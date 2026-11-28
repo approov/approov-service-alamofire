@@ -4,16 +4,18 @@ import Foundation
 import Approov
 import MiniSDKTestSupport
 
-/// Integration tests for the ApproovService Alamofire service layer.
+/// Integration tests for the ApproovService Alamofire service layer that are not covered by the
+/// tests shared with the other iOS service layers.
 final class ApproovAFSessionMiniSDKTests: XCTestCase {
-    private let validInitialConfig = "#test-account#mAxOF0ekJUOC36J5XWmVmVipOcUoEdMjhPSp2FVtyTo="
+    private let validInitialConfig = testAccountID
 
     override func setUpWithError() throws {
         try super.setUpWithError()
         MiniSDKAttesterProxyController.reset()
+        MiniSDKAttesterProxyController.resetSdkForTesting()
         ApproovService.resetForTesting()
         ApproovService.setLoggingLevel(.off)
-        try ApproovService.initialize(config: validInitialConfig, comment: "reinit-alamofire-tests")
+        try ApproovService.initialize(config: validInitialConfig, comment: nil)
     }
 
     override func tearDown() {
@@ -25,40 +27,12 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
 
     // MARK: - Initialization
 
-    /// Valid Configuration
-    func testInitializeWithValidConfig() throws {
-        ApproovService.resetForTesting()
-        try ApproovService.initialize(config: validInitialConfig, comment: nil)
-        XCTAssertTrue(ApproovService.isInitialized())
-        XCTAssertTrue(ApproovService.isApproovEnabled())
-    }
-
-    /// Empty Configuration (Valid Comment)
-    func testInitializeWithEmptyConfigBypassMode() throws {
-        ApproovService.resetForTesting()
-        try ApproovService.initialize(config: "", comment: "some-comment")
-        XCTAssertTrue(ApproovService.isInitialized())
-        XCTAssertFalse(ApproovService.isApproovEnabled())
-    }
-
     /// Empty Configuration (Nil Comment, distinct from empty-string comment)
     func testInitializeWithEmptyConfigNilComment() throws {
         ApproovService.resetForTesting()
         try ApproovService.initialize(config: "", comment: nil)
         XCTAssertTrue(ApproovService.isInitialized())
         XCTAssertFalse(ApproovService.isApproovEnabled())
-    }
-
-    /// Empty Then Valid Configuration
-    func testInitializeEmptyThenValidUpgrade() throws {
-        ApproovService.resetForTesting()
-        try ApproovService.initialize(config: "", comment: nil)
-        XCTAssertTrue(ApproovService.isInitialized())
-        XCTAssertFalse(ApproovService.isApproovEnabled())
-
-        try ApproovService.initialize(config: validInitialConfig, comment: nil)
-        XCTAssertTrue(ApproovService.isInitialized())
-        XCTAssertTrue(ApproovService.isApproovEnabled())
     }
 
     /// Empty Configuration after Valid Configuration
@@ -69,13 +43,6 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
 
         // This should be silently ignored
         try ApproovService.initialize(config: "", comment: nil)
-        XCTAssertTrue(ApproovService.isApproovEnabled())
-    }
-
-    /// Same Config Re-initialization
-    func testInitializeSameConfigReinit() throws {
-        XCTAssertNoThrow(try ApproovService.initialize(config: validInitialConfig, comment: nil))
-        XCTAssertTrue(ApproovService.isInitialized())
         XCTAssertTrue(ApproovService.isApproovEnabled())
     }
 
@@ -98,8 +65,8 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         ApproovService.setServiceMutator(TestMutator())
         XCTAssertTrue(ApproovService.getServiceMutator() is TestMutator)
 
-        try ApproovService.initialize(config: validInitialConfig, comment: "reinit-mutator-test")
-        XCTAssertTrue(ApproovService.getServiceMutator() is ApproovServiceMutatorDefault)
+        try ApproovService.initialize(config: validInitialConfig, comment: nil)
+        XCTAssertTrue(ApproovService.getServiceMutator() is ApproovCloseFailureMutator)
     }
 
     /// SDK and Service Layer Initialization Behaviour: guards
@@ -135,46 +102,22 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         assertUnsigned(signed)
     }
 
-    func testInstallMessageSigningUnavailableProceedsUnsigned() throws {
-        ApproovService.resetForTesting()
-        try ApproovService.initialize(config: validInitialConfig, comment: "options:no-install-key")
-
-        let signer = ApproovDefaultMessageSigning()
-            .setDefaultFactory(SignatureParametersFactory().setUseInstallMessageSigning())
-        let signed = try signer.handleInterceptorProcessedRequest(approovTokenRequest(), changes: signingChanges())
-
-        assertUnsigned(signed)
-    }
-
-    func testSignatureBaseFailureProceedsUnsigned() throws {
-        let baseParameters = SignatureParameters()
-            .addComponentIdentifier("x-required-header")
-        let signer = ApproovDefaultMessageSigning()
-            .setDefaultFactory(SignatureParametersFactory()
-                .setBaseParameters(baseParameters)
-                .setUseAccountMessageSigning())
-
-        let signed = try signer.handleInterceptorProcessedRequest(approovTokenRequest(), changes: signingChanges())
-
-        assertUnsigned(signed)
-    }
-
     private func approovTokenRequest() -> URLRequest {
         var request = URLRequest(url: URL(string: "https://api.example.com/protected")!)
         request.httpMethod = "GET"
-        request.setValue("token", forHTTPHeaderField: ApproovService.getApproovTokenHeader())
+        request.setValue("token", forHTTPHeaderField: ApproovService.getTokenHeader())
         return request
     }
 
     private func signingChanges() -> ApproovRequestMutations {
         let changes = ApproovRequestMutations()
-        changes.setTokenHeaderKey(ApproovService.getApproovTokenHeader())
+        changes.setTokenHeaderKey(ApproovService.getTokenHeader())
         return changes
     }
 
     private func assertUnsigned(_ request: URLRequest) {
         XCTAssertNil(request.value(forHTTPHeaderField: "Signature"))
         XCTAssertNil(request.value(forHTTPHeaderField: "Signature-Input"))
-        XCTAssertEqual(request.value(forHTTPHeaderField: ApproovService.getApproovTokenHeader()), "token")
+        XCTAssertEqual(request.value(forHTTPHeaderField: ApproovService.getTokenHeader()), "token")
     }
 }
