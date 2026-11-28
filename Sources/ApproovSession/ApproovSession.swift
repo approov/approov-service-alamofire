@@ -63,15 +63,13 @@ public class ApproovSession: Session {
                 cachedResponseHandler: CachedResponseHandler? = nil,
                 eventMonitors: [EventMonitor] = []) {
         
-        var localInterceptor: RequestInterceptor?
-        // Create approov interceptor
+        // the interceptor of the app adapts and retries each request first, as it is, and the Approov
+        // interceptor adapts it last
         let approovInterceptor = ApproovInterceptor()
-        if let interceptorWrapper = interceptor {
-            // Append the Approov interceptor to the list of adaptors
-            let interceptors : [RequestInterceptor] = [approovInterceptor]
-            localInterceptor = Interceptor(adapters: interceptorWrapper.adapters, retriers: interceptorWrapper.retriers, interceptors: interceptors)
+        let localInterceptor: RequestInterceptor
+        if let appInterceptor = interceptor {
+            localInterceptor = Interceptor(interceptors: [appInterceptor, approovInterceptor])
         } else {
-            // If no interceptor is provided, create a new one with the Approov interceptor
             localInterceptor = approovInterceptor
         }
         
