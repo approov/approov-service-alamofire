@@ -62,10 +62,10 @@ public enum ApproovFetchDecision {
 
 // result from adding Approov protection to a request
 public struct ApproovUpdateResponse {
-    var request: URLRequest
-    var decision: ApproovFetchDecision
-    var sdkMessage: String
-    var error: Error?
+    public internal(set) var request: URLRequest
+    public internal(set) var decision: ApproovFetchDecision
+    public internal(set) var sdkMessage: String
+    public internal(set) var error: Error?
 }
 
 // Log level for controlling the verbosity of os_log output from the ApproovService
@@ -88,17 +88,21 @@ public class ApproovService {
     // the dispatch queue to manage serial access to intializer-modified variables
     private static let initializerQueue = DispatchQueue(label: "ApproovService.initializer", qos: .userInitiated)
 
-    // status of service layer initialization
-    private static var serviceIsInitialized = false
+    // configuration string used for initialization
+    private static var configString: String?
 
-    // whether the native Approov SDK has been successfully initialized with a non-empty config
-    private static var approovEnabled = false
+    // status of Approov SDK initialization
+    private static var serviceIsInitialized = false
 
     // the dispatch queue to manage serial access to other ApproovService state
     private static let stateQueue = DispatchQueue(label: "ApproovService.state", qos: .userInitiated)
 
     // binding header name
     private static var bindingHeader = ""
+
+    // the lock held while a request sets its token binding value and fetches its token, internal so
+    // that a test can hold it
+    static let bindingLock = NSLock()
 
     // Approov token default header
     private static var approovTokenHeader = "Approov-Token"
@@ -109,22 +113,50 @@ public class ApproovService {
     // Approov TraceID optional header
     private static var approovTraceIDHeader: String? = "Approov-TraceID"
 
-    // the target for request processing serviceMutator
-    private static var serviceMutator: ApproovServiceMutator = ApproovServiceMutatorDefault.shared
-
-    // whether to place ApproovTokenFetchStatus inside the Token header when an error occurs or a token is empty
-    private static var useApproovStatusIfNoToken = false
+    // The mutator instance used to control ApproovService behavior at key points in the flow.
+    // Unless set using the ApproovService.setServiceMutator() method, the default
+    // behaviour defined in the default implementation of ApproovServiceMutator will be used.
+    private static var serviceMutator: ApproovServiceMutator = ApproovCloseFailureMutator.instance
 
     // dedicated queue for thread-safe access to the logging level (separate from stateQueue to
     // avoid nested sync deadlocks when logging is checked inside stateQueue-protected methods)
     private static let loggingQueue = DispatchQueue(label: "ApproovService.logging", qos: .userInitiated)
     private static var _loggingLevel: ApproovLogLevel = .info
 
-    // whether to log to the unified logging system
-    // internal access so ApproovDefaultMessageSigning can read the level
+    // the current logging level for os_log output from the ApproovService
     static var loggingLevel: ApproovLogLevel {
         get { loggingQueue.sync { _loggingLevel } }
         set { loggingQueue.sync { _loggingLevel = newValue } }
+    }
+
+    // receives every line the layer writes, with its level, for tests
+    private static var _logSink: ((ApproovLogLevel, String) -> Void)?
+    static var logSink: ((ApproovLogLevel, String) -> Void)? {
+        get { loggingQueue.sync { _logSink } }
+        set { loggingQueue.sync { _logSink = newValue } }
+    }
+
+    /**
+     * Writes one line of the layer's log, if the logging level allows its level. Every line the layer
+     * writes goes through here, so OFF silences the layer completely.
+     *
+     * @param level is the severity of the line
+     * @param message is the line, built only if it is written
+     */
+    static func log(_ level: ApproovLogLevel, _ message: @autoclosure () -> String) {
+        guard level != .off, loggingLevel >= level else {
+            return
+        }
+        let line = message()
+        logSink?(level, line)
+        let type: OSLogType
+        switch level {
+        case .error: type = .error
+        case .info: type = .info
+        case .debug: type = .debug
+        default: type = .default
+        }
+        os_log("%{public}@", type: type, line)
     }
 
     // map of headers that should have their values substituted for secure strings, mapped to their
@@ -136,54 +168,42 @@ public class ApproovService {
 
     // map of URL regexs that should be excluded from any Approov protection, mapped to the compiled Pattern
     private static var exclusionURLRegexs: Dictionary<String, NSRegularExpression> = Dictionary()
+
+    // the ARC of the most recent fetch the layer made, from the request path or a direct method,
+    // protected by lastARCQueue
+    private static let lastARCQueue = DispatchQueue(label: "ApproovService.lastARC", qos: .userInitiated)
+    private static var lastARC = ""
+
+
     
     /**
-     * Returns whether the service layer has been initialized. Returns true even for
-     * empty-config bypass mode.
+     * Gets the Attestation Response Code (ARC) from the most recent token, secure string or custom JWT
+     * fetch made by this layer, either for a request or by a direct method. It performs no fetch of its
+     * own, so it can be read after a rejected request to correlate with your backend API. An empty
+     * string is returned if no fetch has been made since initialization, if the last fetch carried no
+     * ARC, or if ARC is not enabled for the account.
      *
-     * @return true if the service layer has been initialized
+     * @return the ARC of the most recent fetch, or an empty string
      */
-    public static func isInitialized() -> Bool {
-        return initializerQueue.sync { serviceIsInitialized }
+    public static func getLastARC() -> String {
+        return lastARCQueue.sync { lastARC }
     }
 
     /**
-     * Returns whether Approov protection is currently enabled. Returns true only when
-     * the service layer has been initialized with a valid, non-empty configuration string.
+     * Records the ARC of a fetch result as the most recent one. An empty ARC clears the previous
+     * value, as the ARC belongs to the last fetch.
      *
-     * @return true if Approov protection is active
+     * @param result is the fetch result
      */
-    public static func isApproovEnabled() -> Bool {
-        return initializerQueue.sync { approovEnabled }
+    private static func recordLastARC(_ result: ApproovTokenFetchResult) {
+        lastARCQueue.sync { lastARC = result.arc }
     }
 
     /**
-     * Initializes the SDK with the config obtained using `approov sdk -getConfigString` or
-     * in the original onboarding email.
-     *
-     * Initialize ONCE, then configure. Every successful call RESETS all service-layer
-     * configuration — token header and prefix, binding header, trace-ID header, header and
-     * query-parameter substitutions, exclusion URL regexs, and the service mutator — back to
-     * their defaults. Any values set via `setTokenHeader` / `addSubstitutionHeader` /
-     * `addExclusionURLRegex` / `setServiceMutator` (etc.) must therefore be applied AFTER the
-     * final initialize call: re-initializing afterwards, even with the same config, silently
-     * discards them. A warning is logged when a re-initialization discards existing state.
-     *
-     * Calls are forwarded to the native Approov SDK, which is the authority on configuration
-     * identity (it compares the config, the update config AND the comment). The resulting
-     * behaviour is:
-     *   - empty config: initializes the service layer in bypass mode (native SDK not enabled);
-     *   - empty config after a valid init: ignored — no downgrade to bypass and, unlike a
-     *     valid re-initialize, the existing service-layer configuration is preserved (not reset);
-     *   - same config + same comment after a valid init: accepted as a no-op by the native SDK,
-     *     but the service layer still resets its configuration to defaults;
-     *   - same config + a different non-"reinit" comment, or a different config without a
-     *     "reinit" comment: rejected by the native SDK — an `.initializationError` is thrown and
-     *     the existing state is preserved;
-     *   - a "reinit"-prefixed comment: the native SDK reinitializes and the service layer
-     *     resets its configuration to defaults.
-     *
-     * If a non-empty config is used the native SDK is contacted first; service-layer state is
+     * Initializes the ApproovService with the config obtained using `approov sdk -getConfigString`
+     * or in the original onboarding email. The service layer resets its own configuration state
+     * on a successful call, including any custom service mutator and the status-if-no-token
+     * setting. If using a non-empty config, the platform SDK is contacted first; state is
      * only modified after the SDK confirms success, preserving the current operating mode
      * (protected or bypass) if the call fails.
      *
@@ -193,103 +213,113 @@ public class ApproovService {
      */
     public static func initialize(config: String, comment: String? = nil) throws {
         try initializerQueue.sync {
-            // Deliberate strict no-op: once protected, an empty config is ignored entirely.
-            // There is no downgrade from protected to bypass mode and — unlike a valid
-            // re-initialize — the existing service-layer configuration is preserved rather
-            // than reset to defaults (see this method's documentation for the full matrix).
-            if approovEnabled && config.isEmpty {
-                if loggingLevel >= .info {
-                    os_log("ApproovService: ignoring empty config after valid initialization", type: .info)
-                }
+            // If we are already initialized with a valid config, ignore any subsequent
+            // empty config initialization
+            if isApproovEnabledInternal && config.isEmpty {
+                log(.info, "ApproovService already initialized with a valid config; ignoring empty configuration")
                 return
             }
 
-            // Forward all non-empty configs to the native SDK without filtering.
-            // The service layer must not intercept, filter, or short-circuit calls
-            // based on its internal state.
+            // Initialize the platform SDK if not in bypass mode (empty config).
+            // State is only modified after the SDK confirms success, preserving the
+            // current operating mode (protected or bypass) if the call fails.
             if !config.isEmpty {
                 do {
+                    // Approov.initialize is an ObjC BOOL-returning method bridged to Swift as throwing.
+                    // BOOL=YES (first init)  → no throw  → SDK was just initialized.
+                    // BOOL=NO, no NSError   → Foundation._GenericObjCError code 0
+                    //                       → SDK already initialized, equivalent to boolean
+                    //                         false return on Android; log and continue.
+                    // Any other error       → genuine failure → re-throw.
                     try Approov.initialize(config, updateConfig: "auto", comment: comment)
+                    log(.info, "ApproovService: Approov SDK initialized")
                 } catch let error {
-                    // The Swift/Objective-C bridge translates a BOOL=NO return into
-                    // a thrown error with code 0 and domain Foundation._GenericObjCError.
-                    // This indicates "already initialized with the same config" — a benign
-                    // outcome that we treat as success.
+                    // If the error is due to the SDK being initialized already, we ignore it otherwise we throw.
+                    // This is an ObjC/Swift interop artifact: ObjC BOOL return of NO without an NSError
+                    // is bridged as Foundation._GenericObjCError with code 0.
                     let nsError = error as NSError
                     if nsError.code == 0, nsError.domain == "Foundation._GenericObjCError" {
-                        if loggingLevel >= .info {
-                            os_log("ApproovService: native SDK already initialized (same config): %@", type: .info, nsError.localizedDescription)
-                        }
+                        log(.info, "ApproovService: Approov SDK already initialized")
                     } else {
-                        // Real failure — leave service-layer state completely unchanged
-                        if loggingLevel >= .error {
-                            os_log("ApproovService: initialization failed: %@", type: .error, nsError.localizedDescription)
-                        }
+                        // service-layer state NOT modified, prior operating mode preserved
                         throw ApproovError.initializationError(message: "Error initializing Approov SDK: \(nsError.localizedDescription)")
                     }
                 }
             }
-
-            // SDK succeeded (or bypass) — now reset and commit new service-layer state.
-            // A successful initialize always resets the service layer's own configuration
-            // back to defaults; warn if this discards an existing (re-initialize) setup so
-            // that the unsupported "initialize again" pattern is observable.
-            if serviceIsInitialized && loggingLevel >= .warning {
-                os_log("ApproovService: re-initializing — all service-layer configuration (token header, prefixes, substitutions, exclusions, mutator) is being reset to defaults", type: .default)
-            }
+            // SDK succeeded (or bypass): now reset and commit new service-layer state.
             serviceIsInitialized = false
-            resetServiceConfiguration()
+            configString = config
+            stateQueue.sync {
+                bindingHeader = ""
+                approovTokenHeader = "Approov-Token"
+                approovTokenPrefix = ""
+                approovTraceIDHeader = "Approov-TraceID"
+                serviceMutator = ApproovCloseFailureMutator.instance
+                substitutionHeaders = Dictionary()
+                substitutionQueryParams = Set()
+                exclusionURLRegexs = Dictionary()
+                useApproovStatusIfNoToken = false
+            }
+            lastARCQueue.sync { lastARC = "" }
             serviceIsInitialized = true
             if !config.isEmpty {
-                approovEnabled = true
                 // Must match the top CHANGELOG entry (in lock-step with Package.swift releaseTAG
                 // and the podspec s.version); bump all three in a PR before tagging a release.
                 Approov.setUserProperty("approov-service-alamofire/3.7.0")
-                if loggingLevel >= .info {
-                    os_log("ApproovService: initialized with Approov protection enabled", type: .info)
-                }
-            } else {
-                approovEnabled = false
-                if loggingLevel >= .info {
-                    os_log("ApproovService: initialized in bypass mode (empty config)", type: .info)
-                }
             }
         }
     }
 
     /**
-     * Gets the last ARC (Attestation Response Code) code.
+     * Indicates whether the service layer has been initialized.
      *
-     * @return String of the last ARC or empty string if there was none
+     * When initialized with an empty config string this still returns true, even
+     * though Approov SDK calls are bypassed and networking proceeds without
+     * Approov protection.
+     *
+     * @return true if the service layer has been initialized, false otherwise
      */
-    public static func getLastARC() -> String {
-        if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: getLastARC: Approov protection not enabled", type: .error)
-            }
-            return ""
+    public static func isInitialized() -> Bool {
+        initializerQueue.sync {
+            serviceIsInitialized
         }
-        // We have to get the current config and obtain one protected API endpoint at least
-        // get the dynamic pins from Approov
-        guard let approovPins = Approov.getPins("public-key-sha256") else {
-            if loggingLevel >= .error {
-                 os_log("ApproovService: no host pinning information available", type: .error)
-            }
-            return ""
+    }
+
+    private static var isApproovEnabledInternal: Bool {
+        serviceIsInitialized && !(configString?.isEmpty ?? true)
+    }
+
+    /**
+     * Indicates whether Approov protection is enabled for this service layer
+     * instance. If initialization used an empty config string then the layer is
+     * initialized but Approov protection is bypassed.
+     *
+     * @return true if Approov protection is enabled, false otherwise
+     */
+    public static func isApproovEnabled() -> Bool {
+        initializerQueue.sync {
+            isApproovEnabledInternal
         }
-        // The approovPins contains a map of hostnames to pin strings.  We need to skip the '*' entry (Managed Trust Roots),
-        // and use another hostname if available.
-        if let hostname = approovPins.keys.first(where: { $0 != "*" }) {
-            let result = Approov.fetchTokenAndWait(hostname)
-            // Check if a token was fetched successfully and return its arc code
-            if result.token.count > 0 {
-                return result.arc
-            }
-        }
-        if loggingLevel >= .info {
-            os_log("ApproovService: ARC code unavailable", type: .info)
-        }
-        return ""
+    }
+
+    /**
+     * Indicates whether the service layer has been initialized and processes requests. This is
+     * true in bypass mode too. It is the same as isInitialized().
+     *
+     * @return true if the service layer has been initialized, false otherwise
+     */
+    public static func isApproovServiceEnabled() -> Bool {
+        return isInitialized()
+    }
+
+    /**
+     * Indicates whether Approov protection is enabled, false in bypass mode or before
+     * initialization. It is the same as isApproovEnabled().
+     *
+     * @return true if Approov protection is enabled, false otherwise
+     */
+    public static func isApproovProtectionEnabled() -> Bool {
+        return isApproovEnabled()
     }
 
     /**
@@ -304,16 +334,12 @@ public class ApproovService {
      */
     public static func setDevKey(devKey: String) {
         if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: setDevKey: SDK not initialized", type: .error)
-            }
+            log(.error, "ApproovService: setDevKey: SDK not initialized")
             return
         }
         stateQueue.sync {
             Approov.setDevKey(devKey)
-            if loggingLevel >= .debug {
-                os_log("ApproovService: setDevKey")
-            }
+            log(.debug, "ApproovService: setDevKey")
         }
     }
 
@@ -323,15 +349,13 @@ public class ApproovService {
      * "Approov-Token" with no prefix.
      *
      * @param header is the header to place the Approov token on
-     * @param prefix is any prefix String for the Approov token header
+     * @param prefix is any prefix String for the Approov token header, or nil for no prefix
      */
-    public static func setApproovHeader(header: String, prefix: String) {
+    public static func setTokenHeader(header: String, prefix: String?) {
         stateQueue.sync {
             approovTokenHeader = header
-            approovTokenPrefix = prefix
-            if loggingLevel >= .debug {
-                os_log("ApproovService: setApproovHeader: %@ %@", type: .debug, header, prefix)
-            }
+            approovTokenPrefix = prefix ?? ""
+            log(.debug, "ApproovService: setTokenHeader: \(header) \(prefix ?? "")")
         }
     }
 
@@ -340,9 +364,20 @@ public class ApproovService {
      *
      * @return the name of the header used for the Approov token
      */
-    static func getApproovTokenHeader() -> String {
+    public static func getTokenHeader() -> String {
         return stateQueue.sync {
             return approovTokenHeader
+        }
+    }
+
+    /**
+     * Gets the prefix added before the Approov token in its header.
+     *
+     * @return the prefix, or the empty string for none
+     */
+    public static func getTokenPrefix() -> String {
+        return stateQueue.sync {
+            return approovTokenPrefix
         }
     }
 
@@ -352,12 +387,10 @@ public class ApproovService {
      *
      * @param header is the header to place the Approov TraceID on, or nil to disable it
      */
-    public static func setApproovTraceIDHeader(header: String?) {
+    public static func setTraceIDHeader(header: String?) {
         stateQueue.sync {
             approovTraceIDHeader = header
-            if loggingLevel >= .debug {
-                os_log("ApproovService: setApproovTraceIDHeader: %@", type: .debug, header ?? "nil")
-            }
+            log(.debug, "ApproovService: setTraceIDHeader: \(header ?? "nil")")
         }
     }
 
@@ -366,10 +399,42 @@ public class ApproovService {
      *
      * @return the name of the header used for the Approov TraceID, or nil if disabled
      */
-    public static func getApproovTraceIDHeader() -> String? {
+    public static func getTraceIDHeader() -> String? {
         return stateQueue.sync {
             return approovTraceIDHeader
         }
+    }
+
+    /**
+     * Sets the Approov token header and prefix.
+     */
+    @available(*, deprecated, renamed: "setTokenHeader(header:prefix:)")
+    public static func setApproovHeader(header: String, prefix: String) {
+        setTokenHeader(header: header, prefix: prefix)
+    }
+
+    /**
+     * Gets the Approov token header.
+     */
+    @available(*, deprecated, renamed: "getTokenHeader()")
+    public static func getApproovTokenHeader() -> String {
+        return getTokenHeader()
+    }
+
+    /**
+     * Sets the Approov TraceID header, nil to disable it.
+     */
+    @available(*, deprecated, renamed: "setTraceIDHeader(header:)")
+    public static func setApproovTraceIDHeader(header: String?) {
+        setTraceIDHeader(header: header)
+    }
+
+    /**
+     * Gets the Approov TraceID header, nil if disabled.
+     */
+    @available(*, deprecated, renamed: "getTraceIDHeader()")
+    public static func getApproovTraceIDHeader() -> String? {
+        return getTraceIDHeader()
     }
 
     /**
@@ -384,10 +449,51 @@ public class ApproovService {
     public static func setBindingHeader(header: String) {
         stateQueue.sync {
             bindingHeader = header
-            if loggingLevel >= .debug {
-                os_log("ApproovService: setBindingHeader: %@", type: .debug, header)
-            }
+            log(.debug, "ApproovService: setBindingHeader: \(header)")
         }
+    }
+
+    // Indicates if the Approov fetch status should be used as the token header value if the token is empty
+    private static var useApproovStatusIfNoToken: Bool = false
+
+    /**
+     * Sets a flag indicating if the Approov fetch status (e.g. "NO_NETWORK", "MITM_DETECTED")
+     * should be used as the token header value if the actual token fetch fails or returns an empty token.
+     * This allows passing error condition information to the backend via the Approov-Token header,
+     * which might otherwise be empty or missing.
+     *
+     * @param shouldUse is true if the status should be used as the token value
+     */
+    public static func setUseApproovStatusIfNoToken(shouldUse: Bool) {
+        stateQueue.sync {
+            useApproovStatusIfNoToken = shouldUse
+            log(.debug, "ApproovService: setUseApproovStatusIfNoToken: \(String(shouldUse))")
+        }
+    }
+
+    /**
+     * Gets whether the Approov fetch status is used as the token header value when no token was
+     * obtained.
+     *
+     * @return true if the status is used, false (the default) for an empty token
+     */
+    public static func getUseApproovStatusIfNoToken() -> Bool {
+        return stateQueue.sync {
+            return useApproovStatusIfNoToken
+        }
+    }
+
+    /**
+     * Sets the service-layer logging level.
+     *
+     * This controls all logging emitted by the ApproovService layer. Set to `.debug`
+     * when collecting diagnostics for customer issues.
+     *
+     * @param level the desired severity level
+     */
+    public static func setLoggingLevel(_ level: ApproovLogLevel) {
+        loggingLevel = level
+        log(.info, "ApproovService: logging level set to \(level.rawValue)")
     }
 
     /**
@@ -403,59 +509,16 @@ public class ApproovService {
      *              Passing nil to this method will reinstate the default behavior.
      */
     public static func setServiceMutator(_ mutator: ApproovServiceMutator?) {
-        let appliedMutator = mutator ?? ApproovServiceMutatorDefault.shared
-        if loggingLevel >= .debug {
-            os_log("Applied ApproovServiceMutator: %@", type: .debug, String(describing: appliedMutator))
-        }
+        let appliedMutator = mutator ?? ApproovCloseFailureMutator.instance
+        log(.debug, "Applied ApproovServiceMutator: \(String(describing: appliedMutator))")
         stateQueue.sync {
             serviceMutator = appliedMutator
         }
     }
 
     /**
-     * Gets the active service mutator instance that is handling callbacks from ApproovService.
+     * Sets the interceptor extensions callback handlers.
      *
-     * @return the service mutator instance (never nil)
-     */
-    public static func getServiceMutator() -> ApproovServiceMutator {
-        return stateQueue.sync {
-            return serviceMutator
-        }
-    }
-
-    /**
-     * Sets a flag indicating if the Approov fetch status should be used as the token header value
-     * if the actual token fetch fails or returns an empty token. This allows your backend to
-     * distinguish between different failure reasons (e.g., NO_NETWORK, MITM_DETECTED) even when
-     * the Approov-Token would otherwise be empty or missing.
-     *
-     * @param shouldUse the use status boolean
-     */
-    public static func setUseApproovStatusIfNoToken(shouldUse: Bool) {
-        stateQueue.sync {
-            useApproovStatusIfNoToken = shouldUse
-            if loggingLevel >= .info {
-                os_log("ApproovService: setUseApproovStatusIfNoToken %@", type: .info, shouldUse ? "YES" : "NO")
-            }
-        }
-    }
-
-    /**
-     * Sets the service-layer logging level.
-     *
-     * This controls all logging emitted by the ApproovService layer. Set to `.debug`
-     * when collecting diagnostics for customer issues.
-     *
-     * @param level the desired severity level
-     */
-    public static func setLoggingLevel(_ level: ApproovLogLevel) {
-        loggingLevel = level
-        if level >= .info {
-            os_log("ApproovService: logging level set to %d", type: .info, level.rawValue)
-        }
-    }
-
-    /**
      * @deprecated Use setServiceMutator instead.
      */
     @available(*, deprecated, message: "Use setServiceMutator instead.")
@@ -475,6 +538,17 @@ public class ApproovService {
     }
 
     /**
+     * Gets the active service mutator instance that is handling callbacks from ApproovService.
+     *
+     * @return the service mutator instance (never nil)
+     */
+    public static func getServiceMutator() -> ApproovServiceMutator {
+        return stateQueue.sync {
+            return serviceMutator
+        }
+    }
+
+    /**
      * Adds the name of a header which should be subject to secure strings substitution. This
      * means that if the header is present then the value will be used as a key to look up a
      * secure string value which will be substituted into the header value instead. This allows
@@ -488,14 +562,10 @@ public class ApproovService {
         stateQueue.sync {
             if prefix == nil {
                 substitutionHeaders[header] = ""
-                if loggingLevel >= .debug {
-                    os_log("ApproovService: addSubstitutionHeader: %@", type: .debug, header)
-                }
+                log(.debug, "ApproovService: addSubstitutionHeader: \(header)")
             } else {
                 substitutionHeaders[header] = prefix
-                if loggingLevel >= .debug {
-                    os_log("ApproovService: addSubstitutionHeader: %@ %@", type: .debug, header, prefix!)
-                }
+                log(.debug, "ApproovService: addSubstitutionHeader: \(header) \(prefix!)")
             }
         }
     }
@@ -510,9 +580,18 @@ public class ApproovService {
             if substitutionHeaders[header] != nil {
                 substitutionHeaders.removeValue(forKey: header)
             }
-            if loggingLevel >= .debug {
-                os_log("ApproovService: removeSubstitutionHeader: %@", type: .debug, header)
-            }
+            log(.debug, "ApproovService: removeSubstitutionHeader: \(header)")
+        }
+    }
+
+    /**
+     * Gets the map of headers that are subject to substitution.
+     *
+     * @return Dictionary of headers that are subject to substitution, mapped to the required prefix
+     */
+    public static func getSubstitutionHeaders() -> Dictionary<String, String> {
+        return stateQueue.sync {
+            return substitutionHeaders
         }
     }
 
@@ -520,17 +599,14 @@ public class ApproovService {
      * Adds a key name for a query parameter that should be subject to secure strings substitution.
      * This means that if the query parameter is present in a URL then the value will be used as a
      * key to look up a secure string value which will be substituted as the query parameter value
-     * instead. This allows easy migration to the use of secure strings. Note that this function
-     * should be called on initialization rather than for every request.
+     * instead. This allows easy migration to the use of secure strings. 
      *
      * @param key is the query parameter key name to be added for substitution
      */
     public static func addSubstitutionQueryParam(key: String) {
         stateQueue.sync {
             substitutionQueryParams.insert(key)
-            if loggingLevel >= .debug {
-                os_log("ApproovService: addSubstitutionQueryParam: %@", type: .debug, key)
-            }
+            log(.debug, "ApproovService: addSubstitutionQueryParam: \(key)")
         }
     }
 
@@ -542,9 +618,18 @@ public class ApproovService {
     public static func removeSubstitutionQueryParam(key: String) {
         stateQueue.sync {
             substitutionQueryParams.remove(key)
-            if loggingLevel >= .debug {
-                os_log("ApproovService: removeSubstitutionQueryParam: %@", type: .debug, key)
-            }
+            log(.debug, "ApproovService: removeSubstitutionQueryParam: \(key)")
+        }
+    }
+
+    /**
+     * Gets the set of substitution query parameters.
+     *
+     * @return Set of query parameters to be substituted
+     */
+    public static func getSubstitutionQueryParams() -> Set<String> {
+        return stateQueue.sync {
+            return substitutionQueryParams
         }
     }
 
@@ -567,13 +652,9 @@ public class ApproovService {
             do {
                 let regex = try NSRegularExpression(pattern: urlRegex, options: [])
                 exclusionURLRegexs[urlRegex] = regex
-                if loggingLevel >= .debug {
-                    os_log("ApproovService: addExclusionURLRegex: %@", type: .debug, urlRegex)
-                }
+                log(.debug, "ApproovService: addExclusionURLRegex: \(urlRegex)")
             } catch {
-                if loggingLevel >= .debug {
-                    os_log("ApproovService: addExclusionURLRegex: %@ error: %@", type: .debug, urlRegex, error.localizedDescription)
-                }
+                log(.error, "ApproovService: addExclusionURLRegex: \(urlRegex) error: \(error.localizedDescription)")
             }
         }
     }
@@ -587,9 +668,7 @@ public class ApproovService {
         stateQueue.sync {
             if exclusionURLRegexs[urlRegex] != nil {
                 exclusionURLRegexs.removeValue(forKey: urlRegex)
-                if loggingLevel >= .debug {
-                    os_log("ApproovService: removeExclusionURLRegex: %@", type: .debug, urlRegex)
-                }
+                log(.debug, "ApproovService: removeExclusionURLRegex: \(urlRegex)")
             }
         }
     }
@@ -606,30 +685,6 @@ public class ApproovService {
     }
 
     /**
-     * Allows an Approov fetch operation to be performed as early as possible. This
-     * permits a token or secure strings to be available while an application might
-     * be loading resources or is awaiting user input. Since the initial fetch is the
-     * most expensive the prefetch can hide the most latency.
-     */
-    public static func prefetch() {
-        initializerQueue.sync {
-            if serviceIsInitialized && approovEnabled {
-                Approov.fetchToken({(approovResult: ApproovTokenFetchResult) in
-                    if approovResult.status == ApproovTokenFetchStatus.unknownURL {
-                        if loggingLevel >= .debug {
-                            os_log("ApproovService: prefetch: success", type: .debug)
-                        }
-                    } else {
-                        if loggingLevel >= .debug {
-                            os_log("ApproovService: prefetch: %@", type: .debug, Approov.string(from: approovResult.status))
-                        }
-                    }
-                }, "approov.io")
-            }
-        }
-    }
-
-    /**
      * Performs a precheck to determine if the app will pass attestation. This requires secure
      * strings to be enabled for the account, although no strings need to be set up. This will
      * likely require network access so may take some time to complete. It may throw an exception
@@ -637,32 +692,26 @@ public class ApproovService {
      * a rejection (throws a ApproovError.rejectionError) type which might include additional
      * information regarding the rejection reason. An ApproovError.networkingError exception should
      * allow a retry operation to be performed and finally if some other error occurs an
-     * ApproovError.permanentError is raised.
+     * ApproovError.permanentError is raised. Useful during development to check if the app will pass attestation.
      *
      * @throws ApproovError if there was a problem
      */
     public static func precheck() throws {
         if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: precheck: SDK not initialized", type: .error)
-            }
-            throw ApproovError.permanentError(message: "ApproovService: precheck requires Approov to be enabled")
+            log(.error, "ApproovService: precheck: SDK not initialized")
+            throw ApproovError.permanentError(message: "precheck: SDK not initialized")
         }
         // try to fetch a non-existent secure string in order to check for a rejection
         let approovResults = Approov.fetchSecureStringAndWait("precheck-dummy-key", nil)
+        recordLastARC(approovResults)
         if approovResults.status == ApproovTokenFetchStatus.unknownKey {
-            if loggingLevel >= .debug {
-                os_log("ApproovService: precheck: success", type: .debug)
-            }
+            log(.debug, "ApproovService: precheck: success")
         } else {
-            if loggingLevel >= .debug {
-                os_log("ApproovService: precheck: %@", type: .debug, Approov.string(from: approovResults.status))
-            }
+            log(.debug, "ApproovService: precheck: \(statusName(approovResults.status))")
         }
 
-        // process the returned Approov status using the mutator
-        let mutator = stateQueue.sync { return serviceMutator }
-        try mutator.handlePrecheckResult(approovResults)
+        // process the returned Approov status using decision maker
+        try getServiceMutator().handlePrecheckResult(approovResults)
     }
 
     /**
@@ -674,16 +723,12 @@ public class ApproovService {
      */
     public static func getDeviceID() -> String? {
         if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: getDeviceID: SDK not initialized", type: .error)
-            }
+            log(.error, "ApproovService: getDeviceID: SDK not initialized")
             return nil
         }
         let deviceID = Approov.getDeviceID()
         if (deviceID != nil) {
-            if loggingLevel >= .debug {
-                os_log("ApproovService: getDeviceID %@", type: .debug, deviceID!)
-            }
+            log(.debug, "ApproovService: getDeviceID \(deviceID!)")
         }
         return deviceID
     }
@@ -699,15 +744,28 @@ public class ApproovService {
      */
     public static func setDataHashInToken(data: String) {
         if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: setDataHashInToken: SDK not initialized", type: .error)
-            }
+            log(.error, "ApproovService: setDataHashInToken: SDK not initialized")
             return
         }
-        if loggingLevel >= .debug {
-            os_log("ApproovService: setDataHashInToken", type: .debug)
-        }
+        log(.debug, "ApproovService: setDataHashInToken")
         Approov.setDataHashInToken(data)
+    }
+
+    /**
+     * Sets the install attributes for this app installation, a signed JWT that is sent with future
+     * Approov token fetches and appears in later tokens. The server accepts them only if they are
+     * signed, within their expiry and bound to this device ID.
+     *
+     * @param attrs is the signed JWT holding the new install attributes
+     * @throws ApproovError if Approov protection is not enabled
+     */
+    public static func setInstallAttributes(_ attrs: String) throws {
+        if !isApproovEnabled() {
+            log(.error, "ApproovService: setInstallAttributes: SDK not initialized")
+            throw ApproovError.permanentError(message: "setInstallAttributes: SDK not initialized")
+        }
+        log(.debug, "ApproovService: setInstallAttributes")
+        Approov.setInstallAttrsInToken(attrs)
     }
 
     /**
@@ -715,30 +773,28 @@ public class ApproovService {
      * is not possible to use the networking interception to add the token. This will
      * likely require network access so may take some time to complete. If the attestation fails
      * for any reason then an ApproovError is thrown. This will be ApproovNetworkException for
-     * networking issues wher a user initiated retry of the operation should be allowed. Note that
+     * networking issues where a user initiated retry of the operation should be allowed. Note that
      * the returned token should NEVER be cached by your app, you should call this function when
      * it is needed.
      *
-     * @param url is the URL giving the domain for the token fetch
+     * @param url is the full URL (including path) for the token fetch
      * @return String of the fetched token
      * @throws ApproovError if there was a problem
      */
     public static func fetchToken(url: String) throws -> String {
         if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: fetchToken: SDK not initialized", type: .error)
-            }
-            throw ApproovError.permanentError(message: "ApproovService: fetchToken requires Approov to be enabled")
+            log(.error, "ApproovService: fetchToken: SDK not initialized")
+            throw ApproovError.permanentError(message: "fetchToken: SDK not initialized")
         }
         // fetch the Approov token
         let result: ApproovTokenFetchResult = Approov.fetchTokenAndWait(url)
-        if loggingLevel >= .debug {
-            os_log("ApproovService: fetchToken: %@", type: .debug, Approov.string(from: result.status))
-        }
+        recordLastARC(result)
+        log(.debug, "ApproovService: fetchToken: \(statusName(result.status))")
 
-        // process the status using the mutator
-        let mutator = stateQueue.sync { return serviceMutator }
-        try mutator.handleFetchTokenResult(result)
+        // process the status
+        try getServiceMutator().handleFetchTokenResult(result)
+
+        // provide the Approov token result
         return result.token
     }
 
@@ -751,8 +807,209 @@ public class ApproovService {
      */
     @available(*, deprecated, message: "Use getAccountMessageSignature or getInstallMessageSignature instead.")
     public static func getMessageSignature(message: String) -> String? {
+        let firstCall: Bool = loggingQueue.sync {
+            defer { messageSignatureWarned = true }
+            return !messageSignatureWarned
+        }
+        if firstCall {
+            log(.warning, "ApproovService: getMessageSignature is deprecated, use getAccountMessageSignature")
+        }
         return getAccountMessageSignature(message: message)
     }
+
+    /**
+     * Gets the name of a token fetch status, as the Android SDK names it, for the token header,
+     * error messages and logs. The iOS SDK gives prose rather than the name, so the layer holds the
+     * names. A status this table does not know keeps the SDK's own text.
+     *
+     * @param status is the token fetch status
+     * @return the status name, such as "NO_NETWORK"
+     */
+    static func statusName(_ status: ApproovTokenFetchStatus) -> String {
+        switch status {
+        case .success: return "SUCCESS"
+        case .noNetwork: return "NO_NETWORK"
+        case .mitmDetected: return "MITM_DETECTED"
+        case .poorNetwork: return "POOR_NETWORK"
+        case .noApproovService: return "NO_APPROOV_SERVICE"
+        case .badURL: return "BAD_URL"
+        case .unknownURL: return "UNKNOWN_URL"
+        case .unprotectedURL: return "UNPROTECTED_URL"
+        case .notInitialized: return "NOT_INITIALIZED"
+        case .rejected: return "REJECTED"
+        case .disabled: return "DISABLED"
+        case .unknownKey: return "UNKNOWN_KEY"
+        case .badKey: return "BAD_KEY"
+        case .badPayload: return "BAD_PAYLOAD"
+        case .internalError: return "INTERNAL_ERROR"
+        @unknown default: return Approov.string(from: status)
+        }
+    }
+
+    /**
+     * Gets the current time corrected to the Approov servers' clock, in milliseconds since the epoch.
+     * Message signatures take their created and expires times from it. If the Approov SDK gives no time,
+     * it is the device clock.
+     *
+     * @return the current time in milliseconds, adjusted to the Approov servers' clock
+     * @throws ApproovError if Approov protection is not enabled
+     */
+    public static func getServerAdjustedCurrentTimeMS() throws -> Int64 {
+        if !isApproovEnabled() {
+            log(.error, "ApproovService: getServerAdjustedCurrentTimeMS: SDK not initialized")
+            throw ApproovError.permanentError(message: "getServerAdjustedCurrentTimeMS: SDK not initialized")
+        }
+        return serverAdjustedTimeMS()
+    }
+
+    // whether the device clock warning has been written in this process, protected by loggingQueue
+    private static var deviceClockWarned = false
+
+    /**
+     * Gets the current time from the Approov SDK, corrected to the Approov servers' clock. If the SDK
+     * gives no time, because it is not initialized, the result is the device clock, with one warning.
+     *
+     * @return the current time in milliseconds since the epoch
+     */
+    static func serverAdjustedTimeMS() -> Int64 {
+        let time = Approov.getServerAdjustedCurrentTimeMS()
+        if time > 0 {
+            return time
+        }
+        let firstUse: Bool = loggingQueue.sync {
+            defer { deviceClockWarned = true }
+            return !deviceClockWarned
+        }
+        if firstUse {
+            log(.warning, "ApproovService: the Approov servers' time is unavailable, using the device clock")
+        }
+        return Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
+    // the request property holding what the layer changed on a request, which never holds a value the
+    // layer installed, only its digest
+    private static let protectionKey = "io.approov.service.alamofire.protection"
+
+    // a digest of a header value as the network stack keeps it, trimmed of surrounding whitespace
+    private static func headerDigest(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        return ApproovDefaultMessageSigning.sha256(data: Data(trimmed.utf8)).base64EncodedString()
+    }
+
+    // a copy of a request with the protection record set, or removed when it is nil
+    private static func settingProtection(_ record: [String: Any]?, on request: URLRequest) -> URLRequest {
+        guard let mutable = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest else {
+            return request
+        }
+        if let record {
+            URLProtocol.setProperty(record, forKey: protectionKey, in: mutable)
+        } else {
+            URLProtocol.removeProperty(forKey: protectionKey, in: mutable)
+        }
+        return mutable as URLRequest
+    }
+
+    /**
+     * Gets the record of what the layer changed on a request it protected.
+     *
+     * @param request is the request
+     * @return the record, or nil if the layer did not protect the request
+     */
+    static func protectionRecord(of request: URLRequest?) -> [String: Any]? {
+        guard let request else {
+            return nil
+        }
+        return URLProtocol.property(forKey: protectionKey, in: request) as? [String: Any]
+    }
+
+    /**
+     * Records on the protected request what the layer changed from the app's request: each header it
+     * added or changed, with the app's own value and a digest of the installed one, the URL before and
+     * after query substitution, and any body set as data, with its method. The body is kept so that a 307
+     * or 308 follow-up, which carries the body as a stream, can be given its body again as data.
+     *
+     * @param original is the request as the app made it
+     * @param protected is the request the layer protected
+     * @return the protected request carrying the record
+     */
+    private static func recordingProtection(of original: URLRequest, in protected: URLRequest) -> URLRequest {
+        let before = original.allHTTPHeaderFields ?? [:]
+        var headers: [[String: Any]] = []
+        for (name, value) in protected.allHTTPHeaderFields ?? [:] {
+            let appValue = before.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+            if appValue == value {
+                continue
+            }
+            var entry: [String: Any] = ["name": name, "installed": headerDigest(value)]
+            if let appValue {
+                entry["app"] = appValue
+            }
+            headers.append(entry)
+        }
+        var record: [String: Any] = ["headers": headers]
+        if let originalURL = original.url, let protectedURL = protected.url, originalURL != protectedURL {
+            record["originalURL"] = originalURL.absoluteString
+            record["protectedURL"] = protectedURL.absoluteString
+        }
+        if headers.isEmpty && record["protectedURL"] == nil {
+            return protected
+        }
+        if let body = original.httpBody {
+            record["body"] = body
+            record["method"] = original.httpMethod ?? "GET"
+        }
+        return settingProtection(record, on: protected)
+    }
+
+    /**
+     * Gets the body of a protected attempt for its redirect follow-up, if the follow-up carries the body
+     * as a stream and keeps the method, as a 307 or 308 follow-up does. The stream itself is never read.
+     *
+     * @param record is the record of the attempt that was redirected
+     * @param followUp is the follow-up request
+     * @return the body of the attempt, or nil if the follow-up does not carry it as a stream
+     */
+    static func redirectBody(from record: [String: Any]?, for followUp: URLRequest) -> Data? {
+        guard let record, let body = record["body"] as? Data, let method = record["method"] as? String,
+              followUp.httpBody == nil, followUp.httpBodyStream != nil,
+              (followUp.httpMethod ?? "GET") == method else {
+            return nil
+        }
+        return body
+    }
+
+    /**
+     * Strips what the layer added to a request it protected. A header still holding the value the layer
+     * installed is restored to the app's own value, or removed if the app had none, while a header the app
+     * changed since is kept. A substituted query is restored to the app's placeholder only if the URL is
+     * still the one the protection was applied to; any other URL is left exactly as it is.
+     *
+     * @param request is the request, which may be a later attempt of a protected request
+     * @param record is the record of the protection, by default the one the request carries
+     * @return the request without the layer's protection
+     */
+    static func stripProtection(_ request: URLRequest, record: [String: Any]? = nil) -> URLRequest {
+        guard let record = record ?? protectionRecord(of: request) else {
+            return request
+        }
+        var stripped = request
+        for entry in record["headers"] as? [[String: Any]] ?? [] {
+            guard let name = entry["name"] as? String, let installed = entry["installed"] as? String,
+                  let current = stripped.value(forHTTPHeaderField: name), headerDigest(current) == installed else {
+                continue
+            }
+            stripped.setValue(entry["app"] as? String, forHTTPHeaderField: name)
+        }
+        if let protectedURL = record["protectedURL"] as? String, stripped.url?.absoluteString == protectedURL,
+           let originalURL = (record["originalURL"] as? String).flatMap({ URL(string: $0) }) {
+            stripped.url = originalURL
+        }
+        return settingProtection(nil, on: stripped)
+    }
+
+    // whether the getMessageSignature deprecation warning has been written in this process,
+    // protected by loggingQueue
+    private static var messageSignatureWarned = false
 
     /**
      * Gets the signature for the given message using the account-specific signing key.
@@ -763,14 +1020,10 @@ public class ApproovService {
      */
     public static func getAccountMessageSignature(message: String) -> String? {
         if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: getAccountMessageSignature: SDK not initialized", type: .error)
-            }
+            log(.error, "ApproovService: getAccountMessageSignature: SDK not initialized")
             return nil
         }
-        if loggingLevel >= .debug {
-            os_log("ApproovService: getAccountMessageSignature", type: .debug)
-        }
+        log(.debug, "ApproovService: getAccountMessageSignature")
         return Approov.getMessageSignature(message)
     }
 
@@ -783,14 +1036,10 @@ public class ApproovService {
      */
     public static func getInstallMessageSignature(message: String) -> String? {
         if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: getInstallMessageSignature: SDK not initialized", type: .error)
-            }
+            log(.error, "ApproovService: getInstallMessageSignature: SDK not initialized")
             return nil
         }
-        if loggingLevel >= .debug {
-            os_log("ApproovService: getInstallMessageSignature", type: .debug)
-        }
+        log(.debug, "ApproovService: getInstallMessageSignature")
         return Approov.getInstallMessageSignature(message)
     }
 
@@ -814,10 +1063,8 @@ public class ApproovService {
      */
     public static func fetchSecureString(key: String, newDef: String?) throws -> String? {
         if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: fetchSecureString: SDK not initialized", type: .error)
-            }
-            throw ApproovError.permanentError(message: "ApproovService: fetchSecureString requires Approov to be enabled")
+            log(.error, "ApproovService: fetchSecureString: SDK not initialized")
+            throw ApproovError.permanentError(message: "fetchSecureString: SDK not initialized")
         }
         // determine the type of operation as the values themselves cannot be logged
         var type = "lookup"
@@ -827,13 +1074,11 @@ public class ApproovService {
 
         // try and fetch the secure string
         let approovResult = Approov.fetchSecureStringAndWait(key, newDef)
-        if loggingLevel >= .info {
-            os_log("ApproovService: fetchSecureString: %@: %@", type: .info, type, Approov.string(from: approovResult.status))
-        }
+        recordLastARC(approovResult)
+        log(.info, "ApproovService: fetchSecureString: \(type): \(statusName(approovResult.status))")
 
-        // process the returned Approov status using the mutator
-        let mutator = stateQueue.sync { return serviceMutator }
-        try mutator.handleFetchSecureStringResult(approovResult, operation: type, key: key)
+        // process the returned Approov status using decision maker
+        try getServiceMutator().handleFetchSecureStringResult(approovResult, operation: type, key: key)
         return approovResult.secureString
     }
 
@@ -841,10 +1086,10 @@ public class ApproovService {
      * Fetches a custom JWT with the given payload. Note that this call will require network
      * transaction and thus will block for some time, so should not be called from the UI thread.
      * If the fetch fails for any reason an exception will be thrown. Exceptions could be due to
-     * malformed JSON string provided (then an ApproovError.permanentError is raised), a rejection throws
-     * an ApproovError.rejectionError type which might include additional information regarding the failure
-     * reason. An Approov.networkingError exception should allow a retry operation to be performed.
-     * If some other error occurs an Approov.permanentError is raised.
+     * malformed JSON string provided (then an `ApproovError.permanentError` is raised), a rejection throws
+     * an `ApproovError.rejectionError` type which might include additional information regarding the failure
+     * reason. An `ApproovError.networkingError` exception should allow a retry operation to be performed. If
+     * some other error occurs an `ApproovError.permanentError` is raised.
      *
      * @param payload is the marshaled JSON object for the claims to be included
      * @return custom JWT string or nil if an error occurred
@@ -852,62 +1097,104 @@ public class ApproovService {
      */
     public static func fetchCustomJWT(payload: String) throws -> String? {
         if !isApproovEnabled() {
-            if loggingLevel >= .error {
-                os_log("ApproovService: fetchCustomJWT: SDK not initialized", type: .error)
-            }
-            throw ApproovError.permanentError(message: "ApproovService: fetchCustomJWT requires Approov to be enabled")
+            log(.error, "ApproovService: fetchCustomJWT: SDK not initialized")
+            throw ApproovError.permanentError(message: "fetchCustomJWT: SDK not initialized")
         }
         // fetch the custom JWT
         let approovResult = Approov.fetchCustomJWTAndWait(payload)
-        if loggingLevel >= .info {
-            os_log("ApproovService: fetchCustomJWT: %@", type: .info, Approov.string(from: approovResult.status))
-        }
+        recordLastARC(approovResult)
+        log(.info, "ApproovService: fetchCustomJWT: \(statusName(approovResult.status))")
 
-        // process the returned Approov status using the mutator
-        let mutator = stateQueue.sync { return serviceMutator }
-        try mutator.handleFetchCustomJWTResult(approovResult)
+        // process the returned Approov status using decision maker
+        try getServiceMutator().handleFetchCustomJWTResult(approovResult)
         return approovResult.token
     }
 
     /**
-     * Host component only gets resolved if the string includes the protocol used. This is not always the case
-     * when making requests so a convenience method is needed.
+     * Resolves the host of a URL, which Foundation only populates when the string carries a scheme.
+     * Callers sometimes pass a bare host name, so that case is handled by parsing it with a scheme
+     * added.
+     *
+     * Matching on an "https" prefix was wrong for every other scheme: "http://example.com" and
+     * "wss://example.com" both took the bare-name branch and were rewritten to
+     * "https://http://example.com", whose host is not the real one, so the host came back empty or
+     * wrong. A non-empty host is now required at each step, because Foundation returns an empty
+     * string rather than nil for some malformed inputs and an empty host is not a resolution.
+     *
+     * Used for logging only. The token fetch is driven from the full URL string, so this does not
+     * decide whether a host is protected.
      *
      * @param url is the URL being handled
-     * @return String of the host name
+     * @return the host name, or an empty string when none can be resolved
      */
-    private static func hostnameFromURL(url: URL) -> String {
-        if url.absoluteString.starts(with: "https") {
-            return url.host!
+    // internal rather than private so the resolution can be tested directly. Not part of the public API.
+    static func hostnameFromURL(url: URL) -> String {
+        // Already a complete URL: use its host as it stands.
+        if url.scheme != nil, let host = url.host, !host.isEmpty {
+            return host
+        }
+        // No scheme, so treat the string as a bare host name, which needs one before it will parse.
+        if let host = URL(string: "https://" + url.absoluteString)?.host, !host.isEmpty {
+            return host
+        }
+        return ""
+    }
+
+    /**
+     * Gets the form of a URL that may be logged or put in an error message: scheme, host, any port that is
+     * not the default for the scheme, and path, without the user info, query or fragment, which may carry
+     * personal data or a secure string. A string that is not an http or https URL is not shown.
+     *
+     * @param url is the URL string
+     * @return the loggable form of the URL
+     */
+    static func loggableURL(_ url: String) -> String {
+        guard var components = URLComponents(string: url),
+              let scheme = components.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = components.host, !host.isEmpty else {
+            return "(URL not shown)"
+        }
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        if components.port == (scheme == "https" ? 443 : 80) {
+            components.port = nil
+        }
+        return components.string ?? "(URL not shown)"
+    }
+
+    // maps an error from a hook call into the decision: a standard decision keeps its ApproovError, with a
+    // retry for a network failure, while any other error is already a URLError and fails the request
+    private static func applyMutatorError(_ error: Error,
+                                          response: inout ApproovUpdateResponse,
+                                          context: String) {
+        response.error = error
+        if case .networkingError? = error as? ApproovError {
+            response.decision = .ShouldRetry
         } else {
-            let fullHost = "https://" + url.absoluteString
-            let newURL = URL(string: fullHost)
-            if let host = newURL?.host {
-                return host
-            } else {
-                return ""
-            }
+            response.decision = .ShouldFail
         }
     }
 
     /**
-     * Checks if the url matches one of the exclusion regexs.
+     * Fetches the token for a request, bound to the value of the token binding header if the request
+     * carries it. The SDK holds one binding value for the process, so the value is set and the token is
+     * fetched under bindingLock, as otherwise two requests that bind different values can each get a
+     * token bound to the value of the other. Requests without a binding value do not take the lock.
      *
-     * @param url is the URL to be checked
-     * @return  Bool true if url matches preset pattern in Dictionary
+     * @param url is the URL to fetch the token for
+     * @param bindingValue is the value of the binding header, or nil if the request does not carry it
+     * @return the token fetch result
      */
-    private static func isURLExcluded(url: URL) -> Bool {
-        return stateQueue.sync {
-            for (_, regex) in exclusionURLRegexs {
-                let urlString = url.absoluteString
-                let urlStringRange = NSRange(urlString.startIndex..<urlString.endIndex, in: urlString)
-                let matches: [NSTextCheckingResult] = regex.matches(in: urlString, options: [], range: urlStringRange)
-                if !matches.isEmpty {
-                    return true
-                }
-            }
-            return false
+    private static func fetchToken(for url: URL, bindingValue: String?) -> ApproovTokenFetchResult {
+        guard let bindingValue else {
+            return Approov.fetchTokenAndWait(url.absoluteString)
         }
+        bindingLock.lock()
+        defer { bindingLock.unlock() }
+        Approov.setDataHashInToken(bindingValue)
+        return Approov.fetchTokenAndWait(url.absoluteString)
     }
 
     /**
@@ -915,377 +1202,430 @@ public class ApproovService {
      * perform header or query parameter substitutions to include protected secrets.
      *
      * @param request is the original request to be made
-     * @return ApproovUpdateResponse providing an updated requests, plus an errors and status
+     * @param sessionConfig is any URLSessionConfiguration whose httpAdditionalHeaders are consulted for token binding and header substitution lookups (these headers are not merged into the returned request)
+     * @return ApproovUpdateResponse providing an updated request, plus any error and status
+     */
+    public static func updateRequestWithApproov(request: URLRequest, sessionConfig: URLSessionConfiguration?) -> ApproovUpdateResponse {
+        return updateRequestWithApproov(request: request, sessionConfig: sessionConfig, mutator: nil)
+    }
+
+    /**
+     * Convenience function fetching the Approov token and updating the request with it. This will also
+     * perform header or query parameter substitutions to include protected secrets.
+     *
+     * @param request is the original request to be made
+     * @return ApproovUpdateResponse providing an updated request, plus any error and status
      */
     @available(*, deprecated, renamed: "updateRequestWithApproov(_:)")
     public static func updateRequestWithApproov(request: URLRequest) -> ApproovUpdateResponse {
-        return updateRequestWithApproov(request)
+        return updateRequestWithApproov(request: request, sessionConfig: nil, mutator: nil)
     }
 
     /**
      * Updates the request with Approov protection.
      *
      * @param request is the original request to be made
-     * @return ApproovUpdateResponse providing an updated requests, plus an errors and status
+     * @return ApproovUpdateResponse providing an updated request, plus any error and status
      */
     public static func updateRequestWithApproov(_ request: URLRequest) -> ApproovUpdateResponse {
+        return updateRequestWithApproov(request: request, sessionConfig: nil, mutator: nil)
+    }
+
+    /**
+     * Updates a request with Approov as the public form does, deciding it with the given mutator, the one
+     * the request started with, or with the current one if it is nil.
+     */
+    static func updateRequestWithApproov(request: URLRequest, sessionConfig: URLSessionConfiguration?,
+                                         mutator: ApproovServiceMutator?) -> ApproovUpdateResponse {
+        // a request the layer already protected, sent again, is first put back as the app wrote it, so
+        // that a substituted secret is never looked up as a key and nothing is added twice
+        let request = stripProtection(request)
         var changes = ApproovRequestMutations()
-
-        // fetch the mutator that modifies decision-making behavior
-        let mutator = stateQueue.sync { return serviceMutator }
-
-        // check if the mutator wants to process this request
-        do {
-            if try !mutator.handleInterceptorShouldProcessRequest(request) {
-                return ApproovUpdateResponse(request: request, decision: .ShouldProceed, sdkMessage: "", error: nil)
-            }
-        } catch {
-            let nsError = error as NSError
-            return ApproovUpdateResponse(request: request, decision: .ShouldFail, sdkMessage: "", error: ApproovError.permanentError(message: nsError.localizedDescription))
+        guard let url = request.url else {
+            log(.info, "ApproovService: no url provided")
+            return ApproovUpdateResponse(request: request, decision: .ShouldIgnore, sdkMessage: "", error: nil)
+        }
+        if !isApproovEnabled() {
+            log(.debug, "ApproovService: Approov unavailable, forwarding: \(url.host ?? "")")
+            return ApproovUpdateResponse(request: request, decision: .ShouldIgnore, sdkMessage: "", error: nil)
         }
 
-        if let url = request.url {
-            if !isInitialized() || !isApproovEnabled() {
-                if loggingLevel >= .info {
-                    os_log("ApproovService: not initialized or not enabled, forwarding: %@", type: .info, url.absoluteString)
-                }
+        let mutator = mutator ?? getServiceMutator()
+        do {
+            if try !ApproovRequestPathError.callHook("handleInterceptorShouldProcessRequest", { try mutator.handleInterceptorShouldProcessRequest(request) }) {
+                log(.debug, "ApproovService: excluded, forwarding: \(url.host ?? "")")
                 return ApproovUpdateResponse(request: request, decision: .ShouldIgnore, sdkMessage: "", error: nil)
             }
-            if isURLExcluded(url: url) {
-                if loggingLevel >= .info {
-                    os_log("ApproovService: excluded, forwarding: %@", type: .info, url.absoluteString)
-                }
-                return ApproovUpdateResponse(request: request, decision: .ShouldIgnore, sdkMessage: "", error: nil)
-            }
-        } else {
-            if loggingLevel >= .info {
-                os_log("ApproovService: no url provided", type: .info)
-            }
-            return ApproovUpdateResponse(request: request, decision: .ShouldIgnore, sdkMessage: "", error: nil)
+        } catch {
+            var response = ApproovUpdateResponse(request: request, decision: .ShouldFail, sdkMessage: "", error: nil)
+            applyMutatorError(error, response: &response, context: "Interceptor should process request")
+            return response
         }
 
         // we construct a response to return
         var response = ApproovUpdateResponse(request: request, decision: .ShouldFail, sdkMessage: "", error: nil)
 
-        // check if we need to apply a binding header
+        // get all of the headers including those from the session configuration
+        var allHeaders: [String: String] = Dictionary()
+        if (sessionConfig != nil) && (sessionConfig!.httpAdditionalHeaders != nil) {
+            for (key, value) in sessionConfig!.httpAdditionalHeaders! {
+                if (key is String) && (value is String) {
+                    allHeaders[key as! String] = value as? String
+                }
+            }
+        }
+        if (request.allHTTPHeaderFields != nil) {
+            for (key, value) in request.allHTTPHeaderFields! {
+                allHeaders[key] = value
+            }
+        }
+
+        // the value of the binding header, found without regard to case, if the request carries it
         let bindHeader = stateQueue.sync {
             return bindingHeader
         }
-        if bindHeader != "" {
-            // see if the binding header is present
-            if let value = request.value(forHTTPHeaderField: bindHeader) {
-                // add the binding header value as a data hash to Approov token
-                Approov.setDataHashInToken(value)
-            }
-        }
+        let bindingValue = bindHeader.isEmpty ? nil : headerValue(bindHeader, in: allHeaders)
 
-        // fetch an Approov token: request.url can not be nil here
-        let approovResult = Approov.fetchTokenAndWait(request.url!.absoluteString)
-        let hostname = hostnameFromURL(url: request.url!)
-        if loggingLevel >= .info {
-            os_log("ApproovService: updateRequest %@: %@", type: .info, hostname, approovResult.loggableToken())
-        }
-
+        // fetch the Approov token, bound to the binding value if there is one
+        let approovResult = fetchToken(for: url, bindingValue: bindingValue)
+        recordLastARC(approovResult)
+        let hostname = hostnameFromURL(url: url)
+        log(.debug, "ApproovService: updateRequest \(hostname): \(approovResult.loggableToken())")
         // log if a configuration update is received and call fetchConfig to clear the update state
         if approovResult.isConfigChanged {
             Approov.fetchConfig()
-            if loggingLevel >= .info {
-                os_log("ApproovService: dynamic configuration update performed")
-            }
+            log(.info, "ApproovService: dynamic configuration update received")
         }
+        response.sdkMessage = Approov.string(from: approovResult.status)
 
-        // handle the Approov token fetch response with the mutator
-        do {
-            if try !mutator.handleInterceptorFetchTokenResult(approovResult, url: request.url!.absoluteString) {
-                // Determine whether mutator aborted due to rejection, networking issue or config error by running the default logic
-                // we construct a response to return
-                var response = ApproovUpdateResponse(request: request, decision: .ShouldFail, sdkMessage: Approov.string(from: approovResult.status), error: nil)
-                switch approovResult.status {
-                case .noNetwork, .poorNetwork, .mitmDetected:
-                    response.decision = .ShouldRetry
-                    response.error = ApproovError.networkingError(message: response.sdkMessage)
-                case .noApproovService, .unknownURL, .unprotectedURL:
-                    response.decision = .ShouldProceed
-                default:
-                    response.error = ApproovError.permanentError(message: response.sdkMessage)
+        // a protected channel, which may carry secrets, is a token-protected API (SUCCESS) or a
+        // secrets-only API (UNPROTECTED_URL) reached over https; any status but these and UNKNOWN_URL is a
+        // failure status, which says nothing about the host, so there the pin set decides
+        let status = approovResult.status
+        let isHTTPS = url.scheme?.lowercased() == "https"
+        let isFailure = status != .success && status != .unprotectedURL && status != .unknownURL
+        let isProtectedChannel = isHTTPS && (status == .success || status == .unprotectedURL)
+
+        // a failure for a host that is not listed goes out untouched: a standard decision is ignored, and
+        // only the app's own throw aborts it
+        if isFailure && !isListedHost(url.host) {
+            do {
+                _ = try ApproovRequestPathError.callHookIgnoringStandardDecisions("handleInterceptorFetchTokenResult") {
+                    try mutator.handleInterceptorFetchTokenResult(approovResult, url: url.absoluteString)
                 }
+            } catch {
+                applyMutatorError(error, response: &response, context: "Approov token fetch")
                 return response
             }
-        } catch let mutatorError as ApproovError {
-            // Handle specific errors thrown by the mutator (e.g. throwing rejection error or networking error early)
-            switch mutatorError {
-            case .rejectionError:
-                return ApproovUpdateResponse(request: request, decision: .ShouldFail, sdkMessage: Approov.string(from: approovResult.status), error: mutatorError)
-            case .networkingError:
-                return ApproovUpdateResponse(request: request, decision: .ShouldRetry, sdkMessage: Approov.string(from: approovResult.status), error: mutatorError)
-            default:
-                return ApproovUpdateResponse(request: request, decision: .ShouldFail, sdkMessage: Approov.string(from: approovResult.status), error: mutatorError)
-            }
-        } catch {
-            return ApproovUpdateResponse(request: request, decision: .ShouldFail, sdkMessage: Approov.string(from: approovResult.status), error: ApproovError.permanentError(message: error.localizedDescription))
-        }
-
-        response.sdkMessage = Approov.string(from: approovResult.status)
-        var hasChanges = false
-        var setTokenHeaderKey: String?
-        var setTokenHeaderValue: String?
-        var setTraceIDHeaderKey: String?
-        var setTraceIDHeaderValue: String?
-        var setSubstitutionHeaders: [String: String] = [:]
-        var updateURL: URL?
-        var queryKeys: [String] = []
-
-        // All paths proceeding past the Mutator imply the request should continue
-        response.decision = .ShouldProceed
-
-        let tokenHeader = stateQueue.sync { return approovTokenHeader }
-        let tokenPrefix = stateQueue.sync { return approovTokenPrefix }
-        let useStatus = stateQueue.sync { return useApproovStatusIfNoToken }
-
-        // Finalizes the in-flight interceptor result by applying every staged mutation to
-        // `response.request` and then invoking the mutator post-processing callback.
-        //
-        // The function stages changes in local variables first so the success path and the
-        // "proceed without a valid token" path can share the same commit logic. This function:
-        // 1. Writes the Approov token header if one was prepared, which may contain either the
-        //    actual token or an Approov status string when `useApproovStatusIfNoToken` is enabled.
-        // 2. Writes the optional trace ID header.
-        // 3. Applies any secure string header substitutions.
-        // 4. Applies any query parameter substitutions and records them in `changes`.
-        // 5. Passes the fully mutated request through `handleInterceptorProcessedRequest`.
-        //
-        // Calling this before returning is essential for non-success statuses that are still
-        // allowed to proceed by the active mutator; without it the staged status header would
-        // never be written to the outgoing request.
-        func finalizeResponse() -> ApproovUpdateResponse {
-            if hasChanges {
-                if let tokenHeaderKey = setTokenHeaderKey,
-                   let tokenHeaderValue = setTokenHeaderValue {
-                    response.request.setValue(tokenHeaderValue, forHTTPHeaderField: tokenHeaderKey)
-                    changes.setTokenHeaderKey(tokenHeaderKey)
-                }
-                if let traceIDHeaderKey = setTraceIDHeaderKey,
-                   let traceIDHeaderValue = setTraceIDHeaderValue {
-                    response.request.setValue(traceIDHeaderValue, forHTTPHeaderField: traceIDHeaderKey)
-                    changes.setTraceIDHeaderKey(traceIDHeaderKey)
-                }
-                if !setSubstitutionHeaders.isEmpty {
-                    for (header, value) in setSubstitutionHeaders {
-                        response.request.setValue(value, forHTTPHeaderField: header)
-                    }
-                    changes.setSubstitutionHeaderKeys(Array(setSubstitutionHeaders.keys))
-                }
-                if let updateURLString = updateURL?.absoluteString,
-                   let originalURLString = request.url?.absoluteString,
-                   originalURLString != updateURLString {
-                    response.request.url = updateURL
-                    changes.setSubstitutionQueryParamResults(originalURL: originalURLString, substitutionQueryParamKeys: queryKeys)
-                }
-            }
-
-            do {
-                response.request = try mutator.handleInterceptorProcessedRequest(response.request, changes: changes)
-            } catch let error {
-                response.decision = .ShouldFail
-                response.error = ApproovError.permanentError(
-                    message: "Interceptor processed request error: \(error.localizedDescription)")
-            }
-
+            warnOfPlaceholdersLeft(in: request, url: url, headers: allHeaders, isHTTPS: isHTTPS, status: status)
+            response.decision = .ShouldProceed
             return response
         }
 
-        if approovResult.status == .success {
-            // Success Path
-            hasChanges = true
-            setTokenHeaderKey = tokenHeader
-            
-            if useStatus && approovResult.token.isEmpty {
-                setTokenHeaderValue = tokenPrefix + Approov.string(from: approovResult.status)
-            } else {
-                setTokenHeaderValue = tokenPrefix + approovResult.token
+        let shouldAddToken: Bool
+        do {
+            shouldAddToken = try ApproovRequestPathError.callHook("handleInterceptorFetchTokenResult") {
+                try mutator.handleInterceptorFetchTokenResult(approovResult, url: url.absoluteString)
             }
-            
+        } catch {
+            applyMutatorError(error, response: &response, context: "Approov token fetch")
+            return response
+        }
+        response.decision = .ShouldProceed
+        if !isProtectedChannel {
+            warnOfPlaceholdersLeft(in: request, url: url, headers: allHeaders, isHTTPS: isHTTPS, status: status)
+        }
+        if !shouldAddToken && !isProtectedChannel {
+            // nothing to add: a host not added to Approov, or a request the mutator sends without headers
+            return response
+        }
+
+        // the token and trace headers, holding an empty token or the status name after a failure status
+        if shouldAddToken && status != .unknownURL && status != .unprotectedURL {
+            let (tokenHeader, tokenPrefix, useStatus, traceHeader) = stateQueue.sync {
+                (approovTokenHeader, approovTokenPrefix, useApproovStatusIfNoToken, approovTraceIDHeader)
+            }
+            let token = (approovResult.token.isEmpty && useStatus) ? statusName(status) : approovResult.token
+            guard isHeaderCarriable(tokenPrefix) else {
+                response.decision = .ShouldFail
+                response.error = ApproovRequestPathError.configuration("Approov header \(tokenHeader): invalid character in the token prefix")
+                return response
+            }
+            guard isHeaderCarriable(token) else {
+                response.decision = .ShouldFail
+                response.error = ApproovRequestPathError.sdkValue("token", header: tokenHeader)
+                return response
+            }
+            response.request.setValue(tokenPrefix + token, forHTTPHeaderField: tokenHeader)
+            changes.setTokenHeaderKey(tokenHeader)
             let traceID = approovResult.traceID
-            if let traceHeader = stateQueue.sync(execute: { approovTraceIDHeader }),
-               !traceHeader.isEmpty, !traceID.isEmpty {
-                hasChanges = true
-                setTraceIDHeaderKey = traceHeader
-                setTraceIDHeaderValue = traceID
-            }
-        } else if approovResult.status != .noApproovService,
-                  approovResult.status != .unknownURL,
-                  approovResult.status != .unprotectedURL {
-            // We are proceeding (allowed by mutator) with a failure status.
-            // Add the status string to the Approov token header if
-            // useApproovStatusIfNoToken is set, so callers can observe it.
-            if useStatus {
-                hasChanges = true
-                setTokenHeaderKey = tokenHeader
-                setTokenHeaderValue = tokenPrefix + Approov.string(from: approovResult.status)
-            }
-        }
-
-        // we only continue additional processing if we had a valid status from Approov, to prevent additional delays
-        // by trying to fetch from Approov again and this also protects against header substitutions in domains not
-        // protected by Approov and therefore are potentially subject to a MitM.
-        if approovResult.status != .success {
-            return finalizeResponse()
-        }
-
-        // we now deal with any headers substitutions, which may require further fetches but these
-        // should be using cached results
-        if let requestHeaders = response.request.allHTTPHeaderFields {
-            let subsHeadersCopy = stateQueue.sync {
-                return substitutionHeaders
-            }
-
-            // apply any header substitutions using the mutator policy
-            for (header, prefix) in subsHeadersCopy {
-                if let headerValue = requestHeaders[header], headerValue.hasPrefix(prefix), headerValue.count > prefix.count {
-                    let key = String(headerValue.dropFirst(prefix.count))
-                    let approovResults = Approov.fetchSecureStringAndWait(key, nil)
-
-                    // we check if mutator allows processing substitution
-                    var fetchString = false
-                    do {
-                        if try mutator.handleInterceptorHeaderSubstitutionResult(approovResults, header: header) {
-                            fetchString = true
-                        }
-                    } catch let mutatorError as ApproovError {
-                        switch mutatorError {
-                        case .networkingError:
-                            response.decision = .ShouldRetry
-                            response.error = mutatorError
-                        default:
-                            response.decision = .ShouldFail
-                            response.error = mutatorError
-                        }
-                        return response
-                    } catch {
-                        response.decision = .ShouldFail
-                        response.error = ApproovError.permanentError(message: error.localizedDescription)
-                        return response
-                    }
-
-                    if fetchString {
-                        if loggingLevel >= .info {
-                            os_log("ApproovService: Substituting header: %@, %@", type: .info, header, Approov.string(from: approovResults.status))
-                        }
-                        if approovResults.status == ApproovTokenFetchStatus.success {
-                            if let secureStringResult = approovResults.secureString {
-                                hasChanges = true;
-                                setSubstitutionHeaders[header] = prefix + secureStringResult
-                            } else {
-                                response.decision = .ShouldFail
-                                response.error = ApproovError.permanentError(message: "Header substitution: key lookup error")
-                                return response
-                            }
-                        }
-                    }
+            if let traceHeader, !traceHeader.isEmpty, !traceID.isEmpty {
+                guard isHeaderCarriable(traceID) else {
+                    response.decision = .ShouldFail
+                    response.error = ApproovRequestPathError.sdkValue("trace ID", header: traceHeader)
+                    return response
                 }
+                response.request.setValue(traceID, forHTTPHeaderField: traceHeader)
+                changes.setTraceIDHeaderKey(traceHeader)
             }
         }
 
-        // we now deal with any query parameter substitutions, which may require further fetches but these
-        // should be using cached results
-        if let originalURL = request.url {
-            let subsQueryParamsCopy = stateQueue.sync {
-                return substitutionQueryParams
-            }
-            var updateURLString = originalURL.absoluteString
-            for entry in subsQueryParamsCopy {
-                let urlStringRange = NSRange(updateURLString.startIndex..<updateURLString.endIndex, in: updateURLString)
-                let regex = try! NSRegularExpression(pattern: #"[\\?&]"# + entry + #"=([^&;]+)"#, options: [])
-                let matches: [NSTextCheckingResult] = regex.matches(in: updateURLString, options: [], range: urlStringRange)
-                for match: NSTextCheckingResult in matches {
-                    // we skip the range at index 0 as this is the match (e.g. ?Api-Key=api_key_placeholder) for the whole
-                    // regex, but we only want to replace the query parameter value part (e.g. api_key_placeholder)
-                    for rangeIndex in 1..<match.numberOfRanges {
-                        // we have found an occurrence of the query parameter to be replaced so we look up the existing
-                        // value as a key for a secure string
-                        let matchRange = match.range(at: rangeIndex)
-                        if let substringRange = Range(matchRange, in: updateURLString) {
-                            let queryValue = String(updateURLString[substringRange])
-                            let approovResults = Approov.fetchSecureStringAndWait(String(queryValue), nil)
-                            
-                            if loggingLevel >= .info {
-                                os_log("ApproovService: Attempting query parameter substitution: %@, %@", entry,
-                                    Approov.string(from: approovResults.status))
-                            }
-
-                            var allowSub = false
-                            do {
-                                allowSub = try mutator.handleInterceptorQueryParamSubstitutionResult(approovResults, queryKey: entry)
-                            } catch let mutatorError as ApproovError {
-                                switch mutatorError {
-                                case .networkingError:
-                                    response.decision = .ShouldRetry
-                                    response.error = mutatorError
-                                default:
-                                    response.decision = .ShouldFail
-                                    response.error = mutatorError
-                                }
-                                return response
-                            } catch {
-                                response.decision = .ShouldFail
-                                response.error = ApproovError.permanentError(message: error.localizedDescription)
-                                return response
-                            }
-
-                            // process the result of the secure string fetch operation
-                            if allowSub && approovResults.status == .success {
-                                // perform a query substitution
-                                if let secureStringResult = approovResults.secureString {
-                                    hasChanges = true
-                                    queryKeys.append(entry)
-                                    updateURLString.replaceSubrange(Range(matchRange, in: updateURLString)!, with: secureStringResult)
-                                    updateURL = URL(string: updateURLString)
-                                    if updateURL == nil {
-                                        response.decision = .ShouldFail
-                                        response.error = ApproovError.permanentError(
-                                            message: "Query parameter substitution for \(entry): malformed URL \(updateURLString)")
-                                        return response
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        // secure strings only on a protected channel, every placeholder ending as its value, its status
+        // name, or as the app wrote it when the value cannot be carried or the mutator declined it
+        if isProtectedChannel {
+            do {
+                try substituteHeaders(&response.request, headers: allHeaders, mutator: mutator, changes: changes)
+                try substituteQueryParams(&response.request, mutator: mutator, changes: changes)
+            } catch {
+                applyMutatorError(error, response: &response, context: "Secure string substitution")
+                return response
             }
         }
-        return finalizeResponse()
+
+        // call the processed request callback
+        do {
+            response.request = try ApproovRequestPathError.callHook("handleInterceptorProcessedRequest") { try mutator.handleInterceptorProcessedRequest(response.request, changes: changes) }
+        } catch {
+            applyMutatorError(error, response: &response, context: "Interceptor processed request")
+            return response
+        }
+
+        response.request = recordingProtection(of: request, in: response.request)
+        return response
     }
 
     /**
-     * Resets all configurable service-layer state (headers, prefixes, substitutions,
-     * exclusions and the service mutator) back to their defaults. Acquires `stateQueue`
-     * internally, so callers must not already hold it. Initialization flags
-     * (`serviceIsInitialized` / `approovEnabled`) are managed separately by the caller.
+     * Determines whether a host is listed, a key of the SDK pin set other than the Managed Trust Roots
+     * key "*", compared without regard to case or a trailing dot. While the pins cannot be read, or the
+     * pin set is empty, no host is listed.
+     *
+     * @param host is the request host
+     * @return true if the host is listed, false otherwise
      */
-    private static func resetServiceConfiguration() {
+    static func isListedHost(_ host: String?) -> Bool {
+        guard let host = host, let pins = Approov.getPins("public-key-sha256") else {
+            return false
+        }
+        let wanted = normalisedHost(host)
+        return pins.keys.contains { $0 != "*" && normalisedHost($0) == wanted }
+    }
+
+    // a host as pins are looked up: lower case, with no trailing dot
+    static func normalisedHost(_ host: String) -> String {
+        var normalised = host.lowercased()
+        if normalised.hasSuffix(".") {
+            normalised.removeLast()
+        }
+        return normalised
+    }
+
+    // true if a header can carry the value unchanged: tab and printable ASCII only
+    static func isHeaderCarriable(_ value: String) -> Bool {
+        return value.unicodeScalars.allSatisfy { $0 == "\t" || ($0.value >= 0x20 && $0.value <= 0x7E) }
+    }
+
+    /**
+     * Logs a warning for each substitution header or query parameter a request carries that will go out
+     * as the app wrote it because the request is not https or its token fetch returned BAD_URL. The field
+     * is named, never its value.
+     */
+    private static func warnOfPlaceholdersLeft(in request: URLRequest, url: URL, headers: [String: String],
+                                               isHTTPS: Bool, status: ApproovTokenFetchStatus) {
+        guard !isHTTPS || status == .badURL else {
+            return
+        }
+        let reason = isHTTPS ? "BAD_URL" : "not https"
+        for (header, _) in getSubstitutionHeaders() where headerValue(header, in: headers) != nil {
+            log(.warning, "ApproovService: secure string header \(header) not substituted: \(reason)")
+        }
+        let present = Set(queryOccurrences(in: url.absoluteString).map { $0.name })
+        for key in getSubstitutionQueryParams() where present.contains(key) {
+            log(.warning, "ApproovService: secure string query parameter \(key) not substituted: \(reason)")
+        }
+    }
+
+    // a header value from the request and session headers, matched without regard to case
+    private static func headerValue(_ header: String, in headers: [String: String]) -> String? {
+        if let value = headers[header] {
+            return value
+        }
+        return headers.first { $0.key.caseInsensitiveCompare(header) == .orderedSame }?.value
+    }
+
+    /**
+     * Substitutes the secure strings named by the substitution headers of a request on a protected
+     * channel. A SUCCESS the mutator accepts replaces the placeholder if a header can carry the value,
+     * otherwise the placeholder stays with a warning; a SUCCESS the mutator declines leaves it; UNKNOWN_KEY
+     * leaves the value as the app wrote it, as in 3.5.x, since it is not a secure string key; any other
+     * status replaces it with the status name after the prefix.
+     */
+    private static func substituteHeaders(_ request: inout URLRequest, headers: [String: String],
+                                          mutator: ApproovServiceMutator,
+                                          changes: ApproovRequestMutations) throws {
+        var substituted: [String] = []
+        for (header, prefix) in getSubstitutionHeaders() {
+            guard let value = headerValue(header, in: headers), value.hasPrefix(prefix), value.count > prefix.count else {
+                continue
+            }
+            let key = String(value.dropFirst(prefix.count))
+            let result = Approov.fetchSecureStringAndWait(key, nil)
+            recordLastARC(result)
+            log(.debug, "ApproovService: header substitution: \(header), \(statusName(result.status)), ARC: \(result.arc)")
+            let accepted = try ApproovRequestPathError.callHook("handleInterceptorHeaderSubstitutionResult") {
+                try mutator.handleInterceptorHeaderSubstitutionResult(result, header: header)
+            }
+            if result.status == .success {
+                guard accepted, let secret = result.secureString else {
+                    continue
+                }
+                if isHeaderCarriable(secret) {
+                    request.setValue(prefix + secret, forHTTPHeaderField: header)
+                    substituted.append(header)
+                } else {
+                    log(.warning, "ApproovService: secure string header \(header) not substituted: the value cannot be carried in a header")
+                }
+            } else if result.status == .unknownKey {
+                // not a secure string key, so the value is the app's own and is left as it is
+            } else {
+                request.setValue(prefix + statusName(result.status), forHTTPHeaderField: header)
+            }
+        }
+        if !substituted.isEmpty {
+            changes.setSubstitutionHeaderKeys(substituted)
+        }
+    }
+
+    // an occurrence of a query parameter: its name and the range of its value in the URL string, both
+    // as they are written in the URL
+    struct QueryOccurrence {
+        let name: String
+        let value: Range<String.Index>
+    }
+
+    /**
+     * Finds every query parameter in a URL string as it is written, without decoding or re-encoding it.
+     *
+     * @param urlString is the URL string
+     * @return the occurrences in order
+     */
+    static func queryOccurrences(in urlString: String) -> [QueryOccurrence] {
+        guard let queryStart = urlString.firstIndex(of: "?") else {
+            return []
+        }
+        let queryEnd = urlString[queryStart...].firstIndex(of: "#") ?? urlString.endIndex
+        var occurrences: [QueryOccurrence] = []
+        var fieldStart = urlString.index(after: queryStart)
+        while fieldStart <= queryEnd {
+            let fieldEnd = urlString[fieldStart..<queryEnd].firstIndex(of: "&") ?? queryEnd
+            if let equals = urlString[fieldStart..<fieldEnd].firstIndex(of: "=") {
+                let name = String(urlString[fieldStart..<equals])
+                occurrences.append(QueryOccurrence(name: name, value: urlString.index(after: equals)..<fieldEnd))
+            }
+            if fieldEnd == queryEnd {
+                break
+            }
+            fieldStart = urlString.index(after: fieldEnd)
+        }
+        return occurrences
+    }
+
+    // the value of the query occurrence at a position, as written, if the URL still has the same
+    // occurrences with the same name there
+    private static func readBack(of name: String, at position: Int, count: Int, in urlString: String) -> String? {
+        let found = queryOccurrences(in: urlString)
+        guard found.count == count, found[position].name == name else {
+            return nil
+        }
+        return String(urlString[found[position].value])
+    }
+
+    /**
+     * Substitutes the secure strings named by every occurrence of each substitution query parameter of a
+     * request on a protected channel, each with its own outcome as for headers. A value is used only if
+     * the URL carries it unchanged: the candidate URL must parse and give the value back, as written or
+     * percent-decoded, in the same place. The key is matched as a literal string, and nothing else in
+     * the URL is changed.
+     */
+    private static func substituteQueryParams(_ request: inout URLRequest, mutator: ApproovServiceMutator,
+                                              changes: ApproovRequestMutations) throws {
+        guard let original = request.url?.absoluteString else {
+            return
+        }
+        let keys = getSubstitutionQueryParams()
+        var urlString = original
+        var substituted: [String] = []
+        var index = 0
+        while true {
+            let occurrences = queryOccurrences(in: urlString)
+            guard index < occurrences.count else {
+                break
+            }
+            let occurrence = occurrences[index]
+            index += 1
+            guard keys.contains(occurrence.name) else {
+                continue
+            }
+            let written = String(urlString[occurrence.value])
+            guard !written.isEmpty else {
+                continue
+            }
+            let result = Approov.fetchSecureStringAndWait(written.removingPercentEncoding ?? written, nil)
+            recordLastARC(result)
+            log(.debug, "ApproovService: query parameter substitution: \(occurrence.name), \(statusName(result.status)), ARC: \(result.arc)")
+            let accepted = try ApproovRequestPathError.callHook("handleInterceptorQueryParamSubstitutionResult") {
+                try mutator.handleInterceptorQueryParamSubstitutionResult(result, queryKey: occurrence.name)
+            }
+            let replacement: String
+            if result.status == .success {
+                guard accepted, let secret = result.secureString else {
+                    continue
+                }
+                replacement = secret
+            } else if result.status == .unknownKey {
+                // not a secure string key, so the value is the app's own and is left as it is
+                continue
+            } else {
+                replacement = statusName(result.status)
+            }
+            var candidate = urlString
+            candidate.replaceSubrange(occurrence.value, with: replacement)
+            guard let carried = URL(string: candidate)?.absoluteString,
+                  readBack(of: occurrence.name, at: index - 1, count: occurrences.count, in: carried)
+                    .map({ $0 == replacement || $0.removingPercentEncoding == replacement }) == true else {
+                log(.warning, "ApproovService: secure string query parameter \(occurrence.name) not substituted: the value cannot be carried in the URL")
+                continue
+            }
+            urlString = carried
+            if result.status == .success {
+                substituted.append(occurrence.name)
+            }
+        }
+        if urlString != original, let url = URL(string: urlString) {
+            request.url = url
+            changes.setSubstitutionQueryParamResults(originalURL: original, substitutionQueryParamKeys: substituted)
+        }
+    }
+
+    static func resetForTesting() {
+        ApproovTrustManager.resetForTesting()
+        ApproovDefaultMessageSigning.resetMissingSignatureLogsForTesting()
+        lastARCQueue.sync { lastARC = "" }
+        loggingQueue.sync { messageSignatureWarned = false }
+        initializerQueue.sync {
+            serviceIsInitialized = false
+            configString = nil
+        }
         stateQueue.sync {
             bindingHeader = ""
             approovTokenHeader = "Approov-Token"
             approovTokenPrefix = ""
             approovTraceIDHeader = "Approov-TraceID"
-            serviceMutator = ApproovServiceMutatorDefault.shared
+            serviceMutator = ApproovCloseFailureMutator.instance
             substitutionHeaders = Dictionary()
             substitutionQueryParams = Set()
             exclusionURLRegexs = Dictionary()
             useApproovStatusIfNoToken = false
         }
-    }
-
-    /**
-     * Resets all service-layer state back to defaults. This is intended for testing only
-     * and should never be called in production code.
-     */
-    static func resetForTesting() {
-        initializerQueue.sync {
-            serviceIsInitialized = false
-            approovEnabled = false
-        }
-        resetServiceConfiguration()
         loggingLevel = .info
     }
 }

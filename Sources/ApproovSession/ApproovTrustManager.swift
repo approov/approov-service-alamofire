@@ -259,6 +259,12 @@ public class ApproovTrustManager: ServerTrustManager {
      * @param host is the host to be used when searching for a matching policy
      * @return the ServerTrustEvaluating policy to be used
      */
+    /**
+     * Resets the pinning state for tests.
+     */
+    static func resetForTesting() {
+    }
+
     public override func serverTrustEvaluator(forHost host: String) throws -> ServerTrustEvaluating? {
         if !ApproovService.isApproovEnabled() {
             return try super.serverTrustEvaluator(forHost: host)

@@ -32,11 +32,12 @@ private class ApproovInterceptor: RequestInterceptor {
      * https://github.com/Alamofire/Alamofire/blob/master/Documentation/AdvancedUsage.md#adapting-and-retrying-requests-with-requestinterceptor
      */
     public func adapt(_ urlRequest: URLRequest, for session: Session, completion: @escaping (Result<URLRequest, Error>) -> Void) {
-        let approovUpdateResponse = ApproovService.updateRequestWithApproov(urlRequest)
+        let approovUpdateResponse = ApproovService.updateRequestWithApproov(request: urlRequest,
+            sessionConfig: session.sessionConfiguration, mutator: nil)
         if (approovUpdateResponse.decision == .ShouldProceed) || (approovUpdateResponse.decision == .ShouldIgnore) {
             completion(.success(approovUpdateResponse.request))
         } else {
-            completion(.failure(approovUpdateResponse.error!))
+            completion(.failure(approovUpdateResponse.error ?? URLError(.unknown)))
         }
     }
 }
