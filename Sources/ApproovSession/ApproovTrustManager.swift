@@ -16,7 +16,6 @@
 
 import Foundation
 import CommonCrypto
-import OSLog
 import Alamofire
 import Approov
 
@@ -76,11 +75,17 @@ public final class ApproovTrustEvaluator: ServerTrustEvaluating {
         }
     }
 
+    // the pin set read once for the connection, or nil if the pins could not be read
+    private let approovPins: [String: [String]]?
+
     /**
      * Construct a new ApproovTrustEvaluator.
+     *
+     * @param pins is the pin set read for the connection, or nil if the pins could not be read
      */
-    init() {
+    init(pins: [String: [String]]?) {
         ApproovTrustEvaluator.initializePKI()
+        approovPins = pins
     }
     
     /**
@@ -156,80 +161,60 @@ public final class ApproovTrustEvaluator: ServerTrustEvaluating {
             return
         }
 
-        // get the dynamic pins from Approov
-        guard let approovPins = Approov.getPins("public-key-sha256") else {
-            // just return if there are no Approov pins (this can happen if Approov is not initialized)
-            if ApproovService.loggingLevel >= .info {
-                os_log("ApproovService: pin verification no Approov pins")
-            }
+        // the pins were read once for this connection; once initialized the SDK always has them, so pins
+        // that cannot be read refuse the connection
+        guard let approovPins = approovPins else {
+            ApproovService.log(.error, "ApproovService: pin verification: pins unavailable for \(host)")
+            throw AFError.serverTrustEvaluationFailed(reason: .trustEvaluationFailed(error: ApproovError.pinningError(message:
+                "ApproovService: pins unavailable for host \(host)")))
+        }
+
+        // the pins for the host, looked up without regard to case or a trailing dot; a host that is not
+        // listed is not pinned
+        let wanted = ApproovService.normalisedHost(host)
+        var listed = false
+        var pinsForHost: [String] = []
+        for (key, pins) in approovPins where key != "*" && ApproovService.normalisedHost(key) == wanted {
+            listed = true
+            pinsForHost.append(contentsOf: pins)
+        }
+        if !listed {
+            ApproovService.log(.debug, "ApproovService: pin verification \(host) unpinned")
             return
         }
-        
-        // determine if the provided pins match the expected ones
-        let isPinMatch: Bool = {
-            if let pins = approovPins[host] {
-                // the host pinning is managed by Approov
-                var pinsForHost = pins
-                if pinsForHost.count == 0 {
-                    // there are no pins set for the host so use managed trust roots if available
-                    if approovPins["*"] == nil {
-                        // there are no managed trust roots so the host is truly unpinned
-                        if ApproovService.loggingLevel >= .info {
-                            os_log("ApproovService: pin verification %@ no pins", host)
-                        }
-                        return true
-                    } else {
-                        // use the managed trust roots for pinning
-                        pinsForHost = approovPins["*"]!
-                    }
-                }
-                
-                // iterate over the certificate chain
-                for serverPublicKey in trust.af.publicKeys {
-                    do {
-                        let spki = try getSPKI(publicKey: serverPublicKey)
-                        let publicKeyHash = sha256(data: spki)
-                        let publicKeyHashBase64 = String(data:publicKeyHash.base64EncodedData(), encoding: .utf8)
-                        for pin in pinsForHost {
-                            if publicKeyHashBase64 == pin {
-                                if ApproovService.loggingLevel >= .debug {
-                                    os_log("ApproovService: matched pin %@ for %@ from %d pins", pin, host, pinsForHost.count)
-                                }
-                                return true
-                            }
-                        }
-                    } catch let error {
-                        // if there is an exception (typically because the certificate type isn't supported to get the SPKI header) then
-                        // we simply log this on the basis that it might not being pinned to anyway
-                        if ApproovService.loggingLevel >= .info {
-                            os_log("ApproovService: skipping pinning for certificate: %@", error.localizedDescription)
-                        }
-                    }
-                }
-                
-                // we didn't find any matching pins
-                if ApproovService.loggingLevel >= .error {
-                    os_log("ApproovService: pin verification failed for %@ with no match for %d pins",
-                           type: .error,
-                           host,
-                           pinsForHost.count)
-                }
-                return false
+        if pinsForHost.isEmpty {
+            // no pins of its own, so the Managed Trust Roots apply, and with none of those either the
+            // connection relies on OS trust
+            pinsForHost = approovPins["*"] ?? []
+            if pinsForHost.isEmpty {
+                ApproovTrustManager.warnOfOSTrust(host: wanted, pins: approovPins)
+                return
             }
-            else {
-                // host is not included in the Approov pins and therefore not pinned
-                if ApproovService.loggingLevel >= .info {
-                    os_log("ApproovService: pin verification %@ unpinned", host)
-                }
-                return true
-            }
-        }()
-        
-        // throw error if pins do not match
-        if !isPinMatch {
-            throw AFError.serverTrustEvaluationFailed(reason: .trustEvaluationFailed(error: ApproovError.pinningError(message:
-                "ApproovService: Public key for host \(host) does not match any Approov pins")))
         }
+
+        // iterate over the certificate chain
+        for serverPublicKey in trust.af.publicKeys {
+            do {
+                let spki = try getSPKI(publicKey: serverPublicKey)
+                let publicKeyHash = sha256(data: spki)
+                let publicKeyHashBase64 = String(data:publicKeyHash.base64EncodedData(), encoding: .utf8)
+                for pin in pinsForHost {
+                    if publicKeyHashBase64 == pin {
+                        ApproovService.log(.debug, "ApproovService: matched pin \(pin) for \(host) from \(pinsForHost.count) pins")
+                        return
+                    }
+                }
+            } catch let error {
+                // if there is an exception (typically because the certificate type isn't supported to get the SPKI header) then
+                // we simply log this on the basis that it might not being pinned to anyway
+                ApproovService.log(.info, "ApproovService: skipping pinning for certificate: \(error.localizedDescription)")
+            }
+        }
+
+        // we didn't find any matching pins
+        ApproovService.log(.error, "ApproovService: pin verification failed for \(host) with no match for \(pinsForHost.count) pins")
+        throw AFError.serverTrustEvaluationFailed(reason: .trustEvaluationFailed(error: ApproovError.pinningError(message:
+            "ApproovService: Public key for host \(host) does not match any Approov pins")))
     }
 }
 
@@ -239,6 +224,11 @@ public final class ApproovTrustEvaluator: ServerTrustEvaluating {
  * See https://alamofire.github.io/Alamofire/Classes/ServerTrustManager.html
  */
 public class ApproovTrustManager: ServerTrustManager {
+    // the hosts warned of OS trust for the current pin set, guarded by osTrustLock
+    private static let osTrustLock = NSLock()
+    private static var osTrustWarnings: Set<String> = []
+    private static var osTrustPins: [String: [String]] = [:]
+
     /**
      * Constructs the ApproovTrustManager.
      *
@@ -252,29 +242,64 @@ public class ApproovTrustManager: ServerTrustManager {
             super.init(allHostsMustBeEvaluated: allHostsMustBeEvaluated, evaluators: [:])
         }
     }
-    
+
     /**
-     * Provides the policy for the given host. The ApproovTrustEvaluator is always used for hosts managed by Approov.
+     * Provides the policy for the given host. While Approov is enabled the ApproovTrustEvaluator is
+     * always used for the hosts in the Approov pin set, matched without regard to case or a trailing
+     * dot, and for every host while the pins cannot be read, so that the connection is refused. Any
+     * other host uses the evaluators given at construction.
+     *
+     * The pinning mutator hook handlePinningShouldProcessRequest is called once for each connection.
+     * Alamofire gives only the host here, so the hook gets a request for "https://<host>" with no
+     * port, path, query or headers of the original request. If the hook declines, the host uses the
+     * evaluators given at construction, and with none of those, the OS default trust evaluation.
      *
      * @param host is the host to be used when searching for a matching policy
      * @return the ServerTrustEvaluating policy to be used
      */
-    /**
-     * Resets the pinning state for tests.
-     */
-    static func resetForTesting() {
-    }
-
     public override func serverTrustEvaluator(forHost host: String) throws -> ServerTrustEvaluating? {
         if !ApproovService.isApproovEnabled() {
             return try super.serverTrustEvaluator(forHost: host)
         }
-        if let approovPins = Approov.getPins("public-key-sha256") {
-            // if Approov dynamic pins are available then we always use them for domains added to Approov
-            if approovPins.keys.contains(host) {
-                return ApproovTrustEvaluator()
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        if let hostURL = components.url,
+           !ApproovService.getServiceMutator().handlePinningShouldProcessRequest(URLRequest(url: hostURL)) {
+            return try super.serverTrustEvaluator(forHost: host)
+        }
+
+        // the pins are read once for the connection and the evaluator checks against that same set
+        let approovPins = Approov.getPins("public-key-sha256")
+        if let approovPins = approovPins {
+            let wanted = ApproovService.normalisedHost(host)
+            if !approovPins.keys.contains(where: { $0 != "*" && ApproovService.normalisedHost($0) == wanted }) {
+                return try super.serverTrustEvaluator(forHost: host)
             }
         }
-        return try super.serverTrustEvaluator(forHost: host)
+        return ApproovTrustEvaluator(pins: approovPins)
+    }
+
+    // logs once per host and pin set that a listed host with no pins and no Managed Trust Roots relies on
+    // OS trust, naming the host and never a pin
+    static func warnOfOSTrust(host: String, pins: [String: [String]]) {
+        osTrustLock.lock()
+        if osTrustPins != pins {
+            osTrustPins = pins
+            osTrustWarnings.removeAll()
+        }
+        let first = osTrustWarnings.insert(host).inserted
+        osTrustLock.unlock()
+        if first {
+            ApproovService.log(.warning, "ApproovService: pin verification \(host) has no pins and no Managed Trust Roots, so its connections rely on OS trust")
+        }
+    }
+
+    // forgets the OS trust warnings, for tests
+    static func resetForTesting() {
+        osTrustLock.lock()
+        osTrustWarnings.removeAll()
+        osTrustPins = [:]
+        osTrustLock.unlock()
     }
 }
