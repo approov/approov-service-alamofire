@@ -244,7 +244,7 @@ public class ApproovService {
                 approovEnabled = true
                 // Must match the top CHANGELOG entry (in lock-step with Package.swift releaseTAG
                 // and the podspec s.version); bump all three in a PR before tagging a release.
-                Approov.setUserProperty("approov-service-alamofire/3.5.7")
+                Approov.setUserProperty("approov-service-alamofire/3.7.0")
                 if loggingLevel >= .info {
                     os_log("ApproovService: initialized with Approov protection enabled", type: .info)
                 }

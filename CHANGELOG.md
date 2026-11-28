@@ -5,6 +5,13 @@ All notable changes to this package will be documented in this file.
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
 
+## [3.7.0] - YYYY-MM-DD
+
+Entries marked **Breaking** need a source change.
+
+### Changed
+- Uses Approov iOS SDK 3.7.0, which requires iOS 12.0 or later. The minimum iOS version is now 12.0.
+
 ## [3.5.7] - 2026-11-28
 
 ### Fixed
