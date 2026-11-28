@@ -32,10 +32,12 @@ private class ApproovInterceptor: RequestInterceptor {
      * https://github.com/Alamofire/Alamofire/blob/master/Documentation/AdvancedUsage.md#adapting-and-retrying-requests-with-requestinterceptor
      */
     public func adapt(_ urlRequest: URLRequest, for session: Session, completion: @escaping (Result<URLRequest, Error>) -> Void) {
+        // the mutator that protects the request also protects its redirects
+        let mutator = ApproovService.getServiceMutator()
         let approovUpdateResponse = ApproovService.updateRequestWithApproov(request: urlRequest,
-            sessionConfig: session.sessionConfiguration, mutator: nil)
+            sessionConfig: session.sessionConfiguration, mutator: mutator)
         if (approovUpdateResponse.decision == .ShouldProceed) || (approovUpdateResponse.decision == .ShouldIgnore) {
-            completion(.success(approovUpdateResponse.request))
+            completion(.success(ApproovSessionDelegate.recordingMutator(mutator, on: approovUpdateResponse.request)))
         } else {
             completion(.failure(approovUpdateResponse.error ?? URLError(.unknown)))
         }
@@ -82,12 +84,11 @@ public class ApproovSession: Session {
             trustManager = serverTrustManager
         }
         
-        // use any user supplied delegate
-        var sessionDelegate = delegate
-        if (sessionDelegate == nil) {
-            sessionDelegate = SessionDelegate()
-        }
-        
+        // use any user supplied delegate, which gets every callback through a delegate that protects
+        // each redirect afresh for its target
+        let sessionDelegate = delegate ?? SessionDelegate()
+        let approovDelegate = ApproovSessionDelegate(forwardingTo: sessionDelegate)
+
         // we always provide a delegate queue
         let delegateQueue = OperationQueue()
         delegateQueue.underlyingQueue = rootQueue
@@ -95,9 +96,9 @@ public class ApproovSession: Session {
         delegateQueue.maxConcurrentOperationCount = 1
                     
         // construct the Approov specialized session
-        let session = URLSession(configuration: configuration, delegate: sessionDelegate, delegateQueue: delegateQueue)
+        let session = URLSession(configuration: configuration, delegate: approovDelegate, delegateQueue: delegateQueue)
         super.init(session: session,
-                   delegate: sessionDelegate!,
+                   delegate: sessionDelegate,
                    rootQueue: rootQueue,
                    startRequestsImmediately: startRequestsImmediately,
                    requestQueue: requestQueue,
