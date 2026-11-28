@@ -14,9 +14,9 @@ This page provides the steps for integrating Approov into your app. A step-by-st
 ## ADDING APPROOV SERVICE DEPENDENCY
 The Approov integration is available via the [Swift Package Manager](https://www.swift.org/package-manager/) and [CocoaPods](https://cocoapods.org/).
 
-**Swift Package Manager** — add a dependency on the package in Xcode using the git repository URL `https://github.com/approov/approov-service-alamofire.git` and choose the version you wish to use.
+**Swift Package Manager**: add a dependency on the package in Xcode using the git repository URL `https://github.com/approov/approov-service-alamofire.git` and choose the version you wish to use.
 
-**CocoaPods** — add the pod to your `Podfile`:
+**CocoaPods**: add the pod to your `Podfile`:
 
 ```ruby
 pod 'ApproovSession'
@@ -41,7 +41,7 @@ import os
 let log = Logger(subsystem: "com.yourcompany.yourapp", category: "approov")
 
 // An app-generated id used to correlate this install/session across your own app logs and
-// your backend. Use a UUID, or any session/user identifier you already have — it is NOT an
+// your backend. Use a UUID, or any session/user identifier you already have. It is NOT an
 // Approov secret.
 let correlationId = UUID().uuidString
 
@@ -56,7 +56,7 @@ do {
         log.notice("Approov initialized in bypass mode (no protection); session=\(correlationId, privacy: .public)")
     }
 } catch {
-    // Initialization failed — log it and continue UNPROTECTED so the app still works.
+    // Initialization failed: log it and continue UNPROTECTED so the app still works.
     // Re-initializing with an empty config string enters bypass mode (initialized, but no
     // Approov token injection, pinning, or secret substitution).
     log.error("Approov init failed (session=\(correlationId, privacy: .public)); continuing unprotected: \(String(describing: error), privacy: .public)")
@@ -66,7 +66,7 @@ do {
 
 The `<enter-your-config-string-here>` is a custom string that configures your Approov account access. This will have been provided in your Approov onboarding email.
 
-On success the example logs the Approov **device ID** (`getDeviceID()`) and an **app-generated session/correlation id** (a UUID, or any session/user identifier you use) so a given install can be correlated across your app logs, backend, and the Approov [Live Metrics](https://approov.io/docs/latest/approov-usage-documentation/#metrics-graphs). If initialization fails, the example re-initializes with an empty config so the app keeps working — but those requests go out **without Approov protection**, so treat the backend as the enforcement point.
+On success the example logs the Approov **device ID** (`getDeviceID()`) and an **app-generated session/correlation id** (a UUID, or any session/user identifier you use) so a given install can be correlated across your app logs, backend, and the Approov [Live Metrics](https://approov.io/docs/latest/approov-usage-documentation/#metrics-graphs). If initialization fails, the example re-initializes with an empty config so the app keeps working, but those requests go out **without Approov protection**, so treat the backend as the enforcement point.
 
 ## USING APPROOV SERVICE
 Once initialized, use an `ApproovSession` in place of the Alamofire `Session`. It transparently adds the `Approov-Token` header, applies dynamic pinning, and performs any configured secret substitutions and message signing on protected requests:

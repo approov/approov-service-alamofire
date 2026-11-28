@@ -5,13 +5,14 @@ All notable changes to this package will be documented in this file.
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
 
-## [3.5.7] - 2026-06-22
+## [3.5.7] - 2026-11-28
 
 ### Fixed
-- Message signing now conforms to the cross-layer fail-open policy (core-project-approov#564). An unavailable account (HS256) signature, an ASN.1/DER decode failure of an ES256 signature, and a header/signature serialization failure now log at error level and proceed **unsigned** instead of aborting the request. Only a required body digest that cannot be generated and an unsupported signing algorithm still fail closed; the backend remains the enforcement point for message signatures.
+- Message signing fails open. The package logs an error and sends the request unsigned if the account (HS256) signature is missing. It does the same if it cannot decode the ES256 signature or serialize a signature header. A required body digest that cannot be generated, an unsupported signing algorithm and malformed signature parameters still fail the request.
 
 ### Changed
-- README rewritten to the standard GitHub layout: shields.io badge row (Swift / iOS / SwiftPM / CocoaPods / Message Signing RFC 9421 / CI build), quickstart sections, and a guarded `initialize()` example (try/catch, `isApproovEnabled()` confirmation, device-ID + app session/correlation id logging, empty-config bypass fallback).
+- The Approov user property includes the package version, `approov-service-alamofire/<version>`.
+- The README has a quickstart and an `initialize(config:)` example with error handling.
 
 ## [3.5.6] - 2026-06-12
 
@@ -21,7 +22,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 - `isInitialized()` public API exposing service-layer initialization state (distinct from `isApproovEnabled()`).
 - `SECURITY.md` with version support table and vulnerability reporting instructions.
 - GitHub Actions CI workflow (`build_and_test.yml`) for automated builds and mini-SDK contract tests.
-- Mini-SDK integration tests covering §1 initialization scenarios: valid config, empty config, empty→valid upgrade, valid→empty (ignored), same-config reinit, different-config rejection with state preservation, mutator reset, and SDK method guards in bypass mode.
+- Mini-SDK integration tests covering initialization scenarios: valid config, empty config, empty→valid upgrade, valid→empty (ignored), same-config reinit, different-config rejection with state preservation, mutator reset, and SDK method guards in bypass mode.
 
 ### Changed
 - Commit-last initialization pattern: service-layer state is only modified after the SDK confirms success, preserving the current operating mode on failure.

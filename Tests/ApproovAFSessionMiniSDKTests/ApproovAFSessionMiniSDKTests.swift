@@ -5,13 +5,8 @@ import Approov
 import MiniSDKTestSupport
 
 /// Integration tests for the ApproovService Alamofire service layer.
-///
-/// Tests are organized to match the sections defined in TESTING_REQUIREMENTS.md
-/// from the core-service-layers-testing repository.
-///
-/// - SeeAlso: `TESTING_REQUIREMENTS.md` in core-service-layers-testing
 final class ApproovAFSessionMiniSDKTests: XCTestCase {
-    private let validInitialConfig = "#cb-ivol#mAxOF0ekJUOC36J5XWmVmVipOcUoEdMjhPSp2FVtyTo="
+    private let validInitialConfig = "#test-account#mAxOF0ekJUOC36J5XWmVmVipOcUoEdMjhPSp2FVtyTo="
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -28,10 +23,9 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - §1 Initialization
-    // TESTING_REQUIREMENTS.md §1
+    // MARK: - Initialization
 
-    /// §1 Valid Configuration
+    /// Valid Configuration
     func testInitializeWithValidConfig() throws {
         ApproovService.resetForTesting()
         try ApproovService.initialize(config: validInitialConfig, comment: nil)
@@ -39,7 +33,7 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         XCTAssertTrue(ApproovService.isApproovEnabled())
     }
 
-    /// §1 Empty Configuration (Valid Comment)
+    /// Empty Configuration (Valid Comment)
     func testInitializeWithEmptyConfigBypassMode() throws {
         ApproovService.resetForTesting()
         try ApproovService.initialize(config: "", comment: "some-comment")
@@ -47,7 +41,7 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         XCTAssertFalse(ApproovService.isApproovEnabled())
     }
 
-    /// §1 Empty Configuration (Nil Comment — distinct from empty-string comment per TESTING_REQUIREMENTS §1)
+    /// Empty Configuration (Nil Comment, distinct from empty-string comment)
     func testInitializeWithEmptyConfigNilComment() throws {
         ApproovService.resetForTesting()
         try ApproovService.initialize(config: "", comment: nil)
@@ -55,7 +49,7 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         XCTAssertFalse(ApproovService.isApproovEnabled())
     }
 
-    /// §1 Empty Then Valid Configuration
+    /// Empty Then Valid Configuration
     func testInitializeEmptyThenValidUpgrade() throws {
         ApproovService.resetForTesting()
         try ApproovService.initialize(config: "", comment: nil)
@@ -67,7 +61,7 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         XCTAssertTrue(ApproovService.isApproovEnabled())
     }
 
-    /// §1 Empty Configuration after Valid Configuration
+    /// Empty Configuration after Valid Configuration
     func testInitializeValidThenEmptyIgnored() throws {
         ApproovService.resetForTesting()
         try ApproovService.initialize(config: validInitialConfig, comment: nil)
@@ -78,16 +72,16 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         XCTAssertTrue(ApproovService.isApproovEnabled())
     }
 
-    /// §1 Same Config Re-initialization
+    /// Same Config Re-initialization
     func testInitializeSameConfigReinit() throws {
         XCTAssertNoThrow(try ApproovService.initialize(config: validInitialConfig, comment: nil))
         XCTAssertTrue(ApproovService.isInitialized())
         XCTAssertTrue(ApproovService.isApproovEnabled())
     }
 
-    /// §1 Different Non-empty Config Re-initialization
+    /// Different Non-empty Config Re-initialization
     func testInitializeDifferentConfigRejectsAndPreservesState() throws {
-        let differentConfig = "#cb-other#mAxOF0ekJUOC36J5XWmVmVipOcUoEdMjhPSp2FVtyTo="
+        let differentConfig = "#test-account-other#mAxOF0ekJUOC36J5XWmVmVipOcUoEdMjhPSp2FVtyTo="
         XCTAssertThrowsError(try ApproovService.initialize(config: differentConfig, comment: nil)) { error in
             guard case ApproovError.initializationError = error else {
                 return XCTFail("Expected initializationError, got \(error)")
@@ -98,7 +92,7 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         XCTAssertTrue(ApproovService.isApproovEnabled())
     }
 
-    /// §1 Service Mutator Reset
+    /// Service Mutator Reset
     func testInitializeResetsMutatorToDefault() throws {
         struct TestMutator: ApproovServiceMutator {}
         ApproovService.setServiceMutator(TestMutator())
@@ -108,7 +102,7 @@ final class ApproovAFSessionMiniSDKTests: XCTestCase {
         XCTAssertTrue(ApproovService.getServiceMutator() is ApproovServiceMutatorDefault)
     }
 
-    /// §1 SDK and Service Layer Initialization Behaviour — guards
+    /// SDK and Service Layer Initialization Behaviour: guards
     func testSDKMethodsGuardedWhenNotEnabled() throws {
         ApproovService.resetForTesting()
         try ApproovService.initialize(config: "", comment: nil)

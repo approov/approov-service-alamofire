@@ -206,7 +206,7 @@ public class ApproovService {
 
             // Forward all non-empty configs to the native SDK without filtering.
             // The service layer must not intercept, filter, or short-circuit calls
-            // based on its internal state (spec §1 line 25).
+            // based on its internal state.
             if !config.isEmpty {
                 do {
                     try Approov.initialize(config, updateConfig: "auto", comment: comment)
