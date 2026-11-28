@@ -206,7 +206,7 @@ public class ApproovService {
 
             // Forward all non-empty configs to the native SDK without filtering.
             // The service layer must not intercept, filter, or short-circuit calls
-            // based on its internal state (spec §1 line 25).
+            // based on its internal state.
             if !config.isEmpty {
                 do {
                     try Approov.initialize(config, updateConfig: "auto", comment: comment)
@@ -242,7 +242,9 @@ public class ApproovService {
             serviceIsInitialized = true
             if !config.isEmpty {
                 approovEnabled = true
-                Approov.setUserProperty("approov-service-alamofire")
+                // Must match the top CHANGELOG entry (in lock-step with Package.swift releaseTAG
+                // and the podspec s.version); bump all three in a PR before tagging a release.
+                Approov.setUserProperty("approov-service-alamofire/3.5.7")
                 if loggingLevel >= .info {
                     os_log("ApproovService: initialized with Approov protection enabled", type: .info)
                 }

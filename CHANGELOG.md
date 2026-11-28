@@ -5,6 +5,15 @@ All notable changes to this package will be documented in this file.
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
 
+## [3.5.7] - 2026-11-28
+
+### Fixed
+- Message signing fails open. The package logs an error and sends the request unsigned if the account (HS256) signature is missing. It does the same if it cannot decode the ES256 signature or serialize a signature header. A required body digest that cannot be generated, an unsupported signing algorithm and malformed signature parameters still fail the request.
+
+### Changed
+- The Approov user property includes the package version, `approov-service-alamofire/<version>`.
+- The README has a quickstart and an `initialize(config:)` example with error handling.
+
 ## [3.5.6] - 2026-06-12
 
 ### Added
@@ -13,7 +22,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 - `isInitialized()` public API exposing service-layer initialization state (distinct from `isApproovEnabled()`).
 - `SECURITY.md` with version support table and vulnerability reporting instructions.
 - GitHub Actions CI workflow (`build_and_test.yml`) for automated builds and mini-SDK contract tests.
-- Mini-SDK integration tests covering §1 initialization scenarios: valid config, empty config, empty→valid upgrade, valid→empty (ignored), same-config reinit, different-config rejection with state preservation, mutator reset, and SDK method guards in bypass mode.
+- Mini-SDK integration tests covering initialization scenarios: valid config, empty config, empty→valid upgrade, valid→empty (ignored), same-config reinit, different-config rejection with state preservation, mutator reset, and SDK method guards in bypass mode.
 
 ### Changed
 - Commit-last initialization pattern: service-layer state is only modified after the SDK confirms success, preserving the current operating mode on failure.
