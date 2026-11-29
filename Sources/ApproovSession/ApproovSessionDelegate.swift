@@ -103,8 +103,9 @@ final class ApproovSessionDelegate: NSObject, URLSessionTaskDelegate, URLSession
     /**
      * Strips what the layer added from the follow-up request of a redirect and passes it to the
      * SessionDelegate, which lets the redirect handlers of the app decide it. The request they choose is
-     * then protected afresh for its target. If the layer refuses to protect it, the task fails with the
-     * error of the refusal.
+     * then protected afresh for its target. Its query parameters are substituted only if its URL is the
+     * URL of the app's own request, so that a query value the server sent is never looked up. If the
+     * layer refuses to protect it, the task fails with the error of the refusal.
      */
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -121,6 +122,7 @@ final class ApproovSessionDelegate: NSObject, URLSessionTaskDelegate, URLSession
 
         // the request that the redirect handlers choose is protected with the mutator the request started with
         let mutator = ApproovSessionDelegate.mutator(for: task)
+        let appURL = (task.originalRequest.map { ApproovService.stripProtection($0) })?.url?.absoluteString
         let protect: (URLRequest?) -> Void = { next in
             guard let next = next, record != nil, ApproovService.isApproovEnabled() else {
                 completionHandler(next)
@@ -129,8 +131,9 @@ final class ApproovSessionDelegate: NSObject, URLSessionTaskDelegate, URLSession
 
             // the token fetch can take some time, so it is not done on the delegate queue
             DispatchQueue.global(qos: .userInitiated).async {
+                let substitutesQuery = appURL != nil && ApproovService.stripProtection(next).url?.absoluteString == appURL
                 let update = ApproovService.updateRequestWithApproov(request: next, sessionConfig: session.configuration,
-                                                                     mutator: mutator)
+                                                                     mutator: mutator, substitutesQuery: substitutesQuery)
                 switch update.decision {
                 case .ShouldProceed:
                     completionHandler(update.request)

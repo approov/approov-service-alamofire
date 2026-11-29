@@ -375,6 +375,20 @@ final class Redirect370Tests: XCTestCase {
                        "a URL the server sent was rewritten")
     }
 
+    func testAQueryValueInTheRedirectLocationIsNeverLookedUp() throws {
+        ApproovService.addSubstitutionQueryParam(key: "k")
+        _ = try ApproovService.fetchSecureString(key: "server-key", newDef: "server-secret")
+        MiniSDKAttesterProxyController.clearCallLog()
+        let target = base + "/after-redirect?k=server-key"
+        let echo = try redirectEcho(try redirectResponse(try redirectRequest(to: target, status: 302)))
+        XCTAssertEqual(echo["url"] as? String, target, "a query value the server sent was rewritten")
+        XCTAssertFalse(MiniSDKAttesterProxyController.callLog().contains("fetchSecureStringAndWait:server-key"),
+                       "a query value the server sent was looked up as a secure string key")
+        let headers = redirectHeaders(echo)
+        XCTAssertNotNil(headers["approov-token"])
+        XCTAssertEqual(headers["api-key"], "secret-value", "the app's header placeholder was not substituted")
+    }
+
     func testTheAppsRedirectHandlerSeesTheStrippedRequestAndItsChoiceIsProtected() throws {
         let handler = RedirectRecordingHandler(header: "X-App")
         let session = try XCTUnwrap(ApproovSession(configuration: .ephemeral, redirectHandler: handler))

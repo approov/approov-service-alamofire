@@ -356,7 +356,7 @@ A download resumed from resume data does not go through the adapter, so it carri
 
 ## Redirects
 
-A redirect is protected again for its target. First, the package removes what it added to the previous attempt: the token, trace and signature headers, and the secure strings. So none of them reaches another host. Then the package processes the follow-up as a new request, with a token fetch for the target URL. This applies also when you set a redirect handler on a single request with `redirect(using:)`.
+A redirect is protected again for its target. First, the package removes what it added to the previous attempt: the token, trace and signature headers, and the secure strings. So none of them reaches another host. Then the package processes the follow-up as a new request, with a token fetch for the target URL. This applies also when you set a redirect handler on a single request with `redirect(using:)`. The package substitutes query parameters in the follow-up only if its URL is the URL of your app's request.
 
 A body redirected with 307 or 308 keeps its `Content-Digest`.
 

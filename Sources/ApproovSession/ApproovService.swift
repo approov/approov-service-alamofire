@@ -1233,10 +1233,12 @@ public class ApproovService {
 
     /**
      * Updates a request with Approov as the public form does, deciding it with the given mutator, the one
-     * the request started with, or with the current one if it is nil.
+     * the request started with, or with the current one if it is nil. Query parameters are substituted
+     * only if substitutesQuery is true.
      */
     static func updateRequestWithApproov(request: URLRequest, sessionConfig: URLSessionConfiguration?,
-                                         mutator: ApproovServiceMutator?) -> ApproovUpdateResponse {
+                                         mutator: ApproovServiceMutator?,
+                                         substitutesQuery: Bool = true) -> ApproovUpdateResponse {
         // a request the layer already protected, sent again, is first put back as the app wrote it, so
         // that a substituted secret is never looked up as a key and nothing is added twice
         let request = stripProtection(request)
@@ -1375,7 +1377,9 @@ public class ApproovService {
         if isProtectedChannel {
             do {
                 try substituteHeaders(&response.request, headers: allHeaders, mutator: mutator, changes: changes)
-                try substituteQueryParams(&response.request, mutator: mutator, changes: changes)
+                if substitutesQuery {
+                    try substituteQueryParams(&response.request, mutator: mutator, changes: changes)
+                }
             } catch {
                 applyMutatorError(error, response: &response, context: "Secure string substitution")
                 return response

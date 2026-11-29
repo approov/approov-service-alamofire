@@ -22,6 +22,7 @@ Entries marked **Breaking** need a source change. See [upgrading from 3.5.x](REA
 - Every log line follows `setLoggingLevel`, and the loggable token is logged at `.debug` only.
 - A missing install or account signature is logged as a warning once per process, and a request sent unsigned as an error once per process. Later occurrences are logged at debug level.
 - Each redirect is protected afresh for its target: the package removes what it added and fetches a token for the target URL. This includes a redirect handler set on a request with `redirect(using:)`. A redirect that your mutator refuses fails the request with your error. See [redirects](ADVANCED.md#redirects).
+- On a redirect, the package substitutes query parameters only if the follow-up URL is the URL of your app's request. The package sends other follow-up URLs as the server wrote them. Header substitution does not change.
 - The `httpAdditionalHeaders` of the session's configuration are read for token binding and secure string substitution.
 - Your mutator's `handlePinningShouldProcessRequest` is called for each new connection, with a request that holds only the scheme and host. See [connection validation](ADVANCED.md#connection-validation).
 - WebSockets are not supported. See [WebSockets](ADVANCED.md#websockets).
