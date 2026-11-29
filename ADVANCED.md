@@ -66,10 +66,11 @@ In the table below, "an Approov protected host" means one of the API domains you
 | `UNKNOWN_URL` (host not protected by Approov) | proceeds untouched | same |
 | `NO_APPROOV_SERVICE`, Approov protected host | proceeds with an empty token header (or the status), but no secure strings | same |
 | `NO_NETWORK`, `POOR_NETWORK`, `MITM_DETECTED`, Approov protected host | fails with `ApproovError.networkingError`, which the user can retry. With `setUseApproovStatusIfNoToken(shouldUse: true)` it proceeds with the status in the token header instead | proceeds with an empty token header (or the status), but no secure strings |
-| any other status (`REJECTED`, `INTERNAL_ERROR`, `BAD_URL`, ...), Approov protected host | fails with `ApproovError.permanentError` | proceeds with an empty token header (or the status), but no secure strings |
+| `BAD_URL` (a URL that is not https), Approov protected host | fails with `ApproovError.permanentError` | proceeds untouched, with no Approov headers, secure strings or signatures |
+| any other status (`REJECTED`, `INTERNAL_ERROR`, ...), Approov protected host | fails with `ApproovError.permanentError` | proceeds with an empty token header (or the status), but no secure strings |
 | any failure status, host not protected by Approov, or any host before the app has its first Approov configuration | proceeds untouched, and no standard mutator fails it | same |
 
-"The status" in this table means the status name in the token header, after any prefix. A request that goes ahead after a failed token fetch also carries the trace header when the SDK gives a trace ID. It is signed too, if you installed [message signing](#message-signing).
+"The status" in this table means the status name in the token header, after any prefix. After a failed token fetch, a request that carries the token header also carries the trace header when the SDK gives a trace ID. If you installed [message signing](#message-signing), the signer signs it too.
 
 `NO_APPROOV_SERVICE` means the app could not reach the Approov service or its failover.
 
@@ -128,6 +129,8 @@ You can add the account signature, `hmac-sha256`, with `setUseInstallAndAccountM
 The signed target URI, and the authority if you cover it, leave out a default port: `:443` for `https` and `:80` for `http`. They also leave out any fragment. So `https://api.example.com:443/v1` and `https://api.example.com/v1` give the same signature base.
 
 A request to a secrets-only API that the SDK reports as `UNPROTECTED_URL` carries no token header and is not signed. A request to an Approov protected host can go ahead after a failed token fetch. It then still carries the token header, empty or with the status. So the signer signs it too, over that value.
+
+The package sends a request that is not https as your app wrote it, with no token header and no signature.
 
 Message signing fails open, with two exceptions. A required body digest that cannot be generated, and an unsupported algorithm from a custom configuration, fail the request with a `URLError`. Any other signature that cannot be produced is left out, and the request goes ahead.
 

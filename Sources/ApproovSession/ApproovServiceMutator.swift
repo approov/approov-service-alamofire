@@ -270,7 +270,8 @@ public final class ApproovAlwaysProceedMutator: ApproovServiceMutator, CustomStr
             // no Approov headers for a host not added to Approov or a secrets-only API
             return false
         default:
-            // SUCCESS adds the token, while any failure proceeds with an empty token header or the status
+            // SUCCESS adds the token, while any failure proceeds with an empty token header or the status,
+            // except BAD_URL, which proceeds as the app wrote it
             return true
         }
     }

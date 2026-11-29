@@ -17,6 +17,7 @@ Entries marked **Breaking** need a source change. See [upgrading from 3.5.x](REA
 - APIs added with `approov api -add <domain> -noApproovToken` receive their secure strings.
 - A failed token fetch only affects requests to your Approov API domains, the hosts in your pin set. Requests to other hosts are sent unchanged.
 - `NO_APPROOV_SERVICE` sends the request with an empty token header and the trace header.
+- If your mutator lets a request that is not https (`BAD_URL`) proceed, the package sends it as your app wrote it. It adds no token or trace header and no signature. `CLOSE_FAILURE` still fails the request.
 - With `setUseApproovStatusIfNoToken(shouldUse: true)` the token header holds the status name, such as `NO_NETWORK`, and network failures proceed instead of failing.
 - Pins are matched to a host regardless of case. A domain with no pins and no Managed Trust Roots connects on OS trust with a warning. Pins that cannot be read refuse the connection.
 - Every log line follows `setLoggingLevel`, and the loggable token is logged at `.debug` only.

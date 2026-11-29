@@ -1337,8 +1337,10 @@ public class ApproovService {
         if !isProtectedChannel {
             warnOfPlaceholdersLeft(in: request, url: url, headers: allHeaders, isHTTPS: isHTTPS, status: status)
         }
-        if !shouldAddToken && !isProtectedChannel {
-            // nothing to add: a host not added to Approov, or a request the mutator sends without headers
+        if !isProtectedChannel && (!shouldAddToken || !isHTTPS || status == .badURL) {
+            // nothing to add: a host not added to Approov, a request the mutator sends without headers, or
+            // a request that is not https or got BAD_URL, which goes out as the app wrote it with no token,
+            // trace header or signature
             return response
         }
 

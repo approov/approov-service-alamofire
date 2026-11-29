@@ -159,6 +159,53 @@ final class Classification370Tests: XCTestCase {
         XCTAssertTrue(warned("Api-Key"), "no warning: \(warnings)")
     }
 
+    // MARK: cleartext
+
+    // the token fetch of a URL that is not https, which the SDK answers with BAD_URL
+    private func nextBadURL(traceID: String) {
+        MiniSDKAttesterProxyController.setNextAttestationDirectiveJSON(
+            "{\"operation\": \"fetchApproovToken\", \"response\": {\"status\": \"BAD_URL\", \"token\": \"\", \"traceID\": \"\(traceID)\"}}")
+    }
+
+    func testACleartextRequestThatProceedsGoesOutAsTheAppWroteIt() throws {
+        ApproovService.addSubstitutionHeader(header: "Api-Key", prefix: nil)
+        let cleartext = base.replacingOccurrences(of: "https://", with: "http://") + "/a"
+        let original = try request(cleartext, header: "Api-Key", value: "api-key")
+        let factory = ApproovDefaultMessageSigning.generateDefaultSignatureParametersFactory()
+        let mutators: [(String, ApproovServiceMutator)] = [
+            ("ALWAYS_PROCEED", ApproovAlwaysProceedMutator.ALWAYS_PROCEED),
+            ("signer", ApproovDefaultMessageSigning(decisions: .ALWAYS_PROCEED).setDefaultFactory(factory)),
+            ("combined signer", ApproovDefaultMessageSigning.combined(decisions: .ALWAYS_PROCEED)),
+        ]
+        for (name, mutator) in mutators {
+            ApproovService.setServiceMutator(mutator)
+            for useStatus in [false, true] {
+                ApproovService.setUseApproovStatusIfNoToken(shouldUse: useStatus)
+                for traceID in ["", "trace-id"] {
+                    nextBadURL(traceID: traceID)
+                    let response = update(original)
+                    let context = "\(name), status in token header \(useStatus), trace ID \"\(traceID)\""
+                    XCTAssertEqual(response.decision, .ShouldProceed, context)
+                    XCTAssertNil(response.error, context)
+                    XCTAssertEqual(response.request.allHTTPHeaderFields, original.allHTTPHeaderFields, context)
+                    XCTAssertEqual(response.request, original, context)
+                    XCTAssertEqual(secureStringFetches(), [], context)
+                }
+            }
+        }
+    }
+
+    func testCloseFailureFailsACleartextRequest() throws {
+        let cleartext = base.replacingOccurrences(of: "https://", with: "http://") + "/a"
+        for useStatus in [false, true] {
+            ApproovService.setUseApproovStatusIfNoToken(shouldUse: useStatus)
+            nextBadURL(traceID: "trace-id")
+            let response = update(try request(cleartext))
+            XCTAssertEqual(response.decision, .ShouldFail, "status in token header \(useStatus)")
+            XCTAssertEqual(response.error?.localizedDescription, "Approov token fetch for \(cleartext): BAD_URL")
+        }
+    }
+
     // MARK: secure string outcomes
 
     func testAFailedFetchWritesItsStatusAfterThePrefix() throws {
