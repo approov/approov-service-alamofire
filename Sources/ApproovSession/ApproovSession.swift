@@ -105,6 +105,6 @@ public class ApproovSession: Session {
                    serverTrustManager: trustManager,
                    redirectHandler: redirectHandler,
                    cachedResponseHandler: cachedResponseHandler,
-                   eventMonitors: eventMonitors)
+                   eventMonitors: eventMonitors + [ApproovMutatorCleanup()])
     }
 }

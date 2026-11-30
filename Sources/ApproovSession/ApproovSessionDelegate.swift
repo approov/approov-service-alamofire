@@ -101,6 +101,28 @@ final class ApproovSessionDelegate: NSObject, URLSessionTaskDelegate, URLSession
     }
 
     /**
+     * Forgets the mutator recorded on a request, if any. A request that Alamofire cancels after it was
+     * adapted gets no task, so it is forgotten here when its Alamofire request finishes.
+     *
+     * @param request is a request that the layer may have recorded a mutator on
+     */
+    static func forgetMutator(of request: URLRequest) {
+        guard let key = URLProtocol.property(forKey: mutatorKey, in: request) as? String else {
+            return
+        }
+        mutatorsLock.lock()
+        mutators.removeValue(forKey: key)
+        mutatorsLock.unlock()
+    }
+
+    // the number of recorded mutators, for tests
+    static var mutatorCountForTesting: Int {
+        mutatorsLock.lock()
+        defer { mutatorsLock.unlock() }
+        return mutators.count
+    }
+
+    /**
      * Strips what the layer added from the follow-up request of a redirect and passes it to the
      * SessionDelegate, which lets the redirect handlers of the app decide it. The request they choose is
      * then protected afresh for its target. Its query parameters are substituted only if its URL is the
@@ -167,5 +189,30 @@ final class ApproovSessionDelegate: NSObject, URLSessionTaskDelegate, URLSession
      */
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         target.urlSession(session, downloadTask: downloadTask, didFinishDownloadingTo: location)
+    }
+}
+
+// ApproovMutatorCleanup forgets the mutators recorded on the requests of an Alamofire request that gets no
+// task. A task's mutator is forgotten when the task completes, but a request cancelled after it was adapted
+// gets no task. The adapter completes on another queue, so the cancel can finish the request before or after
+// Alamofire records the adapted URLRequest on it; each order is caught by one of the two events.
+final class ApproovMutatorCleanup: EventMonitor, @unchecked Sendable {
+    // the queue the cleanup runs on, shared so that tests can wait for it
+    static let cleanupQueue = DispatchQueue(label: "io.approov.service.alamofire.mutatorCleanup")
+
+    let queue: DispatchQueue = ApproovMutatorCleanup.cleanupQueue
+
+    // the adapted URLRequest of a request already cancelled, which Alamofire records but never sends
+    func request(_ request: Request, didCreateURLRequest urlRequest: URLRequest) {
+        if request.isCancelled {
+            ApproovSessionDelegate.forgetMutator(of: urlRequest)
+        }
+    }
+
+    // every URLRequest Alamofire recorded before the request finished
+    func requestDidFinish(_ request: Request) {
+        for urlRequest in request.requests {
+            ApproovSessionDelegate.forgetMutator(of: urlRequest)
+        }
     }
 }
