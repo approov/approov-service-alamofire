@@ -83,10 +83,16 @@ final class Pinning370Tests: XCTestCase {
     }
 
     private func pinningAssertRefused(_ error: AFError?, file: StaticString = #filePath, line: UInt = #line) {
-        guard case .serverTrustEvaluationFailed? = error else {
+        guard case .serverTrustEvaluationFailed(let reason)? = error else {
             XCTFail("expected serverTrustEvaluationFailed, got \(String(describing: error))", file: file, line: line)
             return
         }
+        // the platform's standard pinning error, never an Approov type
+        guard case .trustEvaluationFailed(let inner) = reason else {
+            XCTFail("expected trustEvaluationFailed, got \(reason)", file: file, line: line)
+            return
+        }
+        XCTAssertEqual((inner as? URLError)?.code, .serverCertificateUntrusted, "got \(String(describing: inner))", file: file, line: line)
     }
 
     func testARefusedConnectionIsAServerTrustFailure() throws {

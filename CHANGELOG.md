@@ -12,6 +12,7 @@ Entries marked **Breaking** need a source change. See [upgrading from 3.5.x](REA
 ### Changed
 - Uses Approov iOS SDK 3.7.0, which requires iOS 12.0 or later. The minimum iOS version is now 12.0.
 - **Breaking:** A mutator hook that throws anything other than a `URLError` fails the request with a `URLError` (`.unknown`) naming the hook, with your error as its underlying error. Alamofire gives it to your app inside `AFError.requestAdaptationFailed(error:)`, or `AFError.sessionTaskFailed(error:)` for a redirect. A `URLError` you throw reaches your app unchanged. The standard decisions still throw `ApproovError`.
+- **Breaking:** A connection that Approov pinning refuses fails with `AFError.serverTrustEvaluationFailed` holding a `URLError` (`.serverCertificateUntrusted`), not `ApproovError.pinningError`. Code that matched `pinningError` needs to match the `URLError`.
 - **Breaking:** A required body digest that cannot be generated, or an unsupported signature algorithm, fails the request with a `URLError` instead of `ApproovError.permanentError`.
 - A failed secure string fetch no longer fails the request. The status name replaces the placeholder, such as `Api-Key: REJECTED`, so a backend that checks the value must expect it. A value that is not a secure string key (`UNKNOWN_KEY`) is left as your app wrote it, as in 3.5.x. See [secure strings](ADVANCED.md#secure-strings).
 - APIs added with `approov api -add <domain> -noApproovToken` receive their secure strings.

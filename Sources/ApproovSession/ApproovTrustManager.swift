@@ -165,8 +165,7 @@ public final class ApproovTrustEvaluator: ServerTrustEvaluating {
         // that cannot be read refuse the connection
         guard let approovPins = approovPins else {
             ApproovService.log(.error, "ApproovService: pin verification: pins unavailable for \(host)")
-            throw AFError.serverTrustEvaluationFailed(reason: .trustEvaluationFailed(error: ApproovError.pinningError(message:
-                "ApproovService: pins unavailable for host \(host)")))
+            throw ApproovTrustEvaluator.untrusted("ApproovService: pins unavailable for host \(host)")
         }
 
         // the pins for the host, looked up without regard to case or a trailing dot; a host that is not
@@ -213,8 +212,14 @@ public final class ApproovTrustEvaluator: ServerTrustEvaluating {
 
         // we didn't find any matching pins
         ApproovService.log(.error, "ApproovService: pin verification failed for \(host) with no match for \(pinsForHost.count) pins")
-        throw AFError.serverTrustEvaluationFailed(reason: .trustEvaluationFailed(error: ApproovError.pinningError(message:
-            "ApproovService: Public key for host \(host) does not match any Approov pins")))
+        throw ApproovTrustEvaluator.untrusted("ApproovService: Public key for host \(host) does not match any Approov pins")
+    }
+
+    // the error of a refused connection: Alamofire's server trust failure holding the platform's standard
+    // pinning error, never an Approov type, so the app handles it as any certificate failure
+    static func untrusted(_ message: String) -> AFError {
+        let error = URLError(.serverCertificateUntrusted, userInfo: [NSLocalizedDescriptionKey: message])
+        return AFError.serverTrustEvaluationFailed(reason: .trustEvaluationFailed(error: error))
     }
 }
 

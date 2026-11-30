@@ -93,7 +93,7 @@ Alamofire gives an error from the package's adapter to your response handler as 
 * If your mutator throws any other error, `ApproovError` included, the package wraps it in a `URLError` with code `.unknown`. Its message names the hook, for example `ApproovServiceMutator.handleInterceptorProcessedRequest failed: ...`. Your original error is in its `userInfo` under `NSUnderlyingErrorKey`.
 * A message signing configuration error is a `URLError`. This is a required body digest that cannot be generated, or an unsupported algorithm from a custom configuration.
 
-A connection that fails the check fails with `AFError.serverTrustEvaluationFailed`.
+A connection that fails the check fails with `AFError.serverTrustEvaluationFailed`. When Approov refused it, the reason is `.trustEvaluationFailed(error:)` holding a `URLError` with code `.serverCertificateUntrusted`.
 
 To read the error inside the `AFError`:
 
@@ -310,7 +310,7 @@ Connection checks still apply to excluded requests on domains added to Approov. 
 
 An `ApproovSession` checks the TLS connection to each domain you added to Approov, matched without regard to case. It checks against the certificate public keys configured for the domain. For a domain with none defined, it falls back to the Managed Trust Roots. With neither, the connection relies on OS trust, and the package logs a warning.
 
-It is on by default for every domain you added to Approov. The OS first evaluates the certificate chain. The package then compares the public key of each certificate in that chain with the keys for the domain. A request whose connection fails either check fails with `AFError.serverTrustEvaluationFailed`. If the keys cannot be read, the connection is refused.
+It is on by default for every domain you added to Approov. The OS first evaluates the certificate chain. The package then compares the public key of each certificate in that chain with the keys for the domain. A request whose connection fails either check fails with `AFError.serverTrustEvaluationFailed`. If the keys do not match, or cannot be read, the reason is `.trustEvaluationFailed(error:)` holding a `URLError` with code `.serverCertificateUntrusted`.
 
 A failure logs an error that names the host, such as `ApproovService: pin verification failed for api.example.com with no match for 2 pins`.
 

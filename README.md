@@ -167,3 +167,4 @@ Read the [changelog](CHANGELOG.md) for the full list of changes. Test your app a
 * `prefetch()` is removed. Remove the call.
 * A mutator hook that throws something other than a `URLError` now fails the request with a `URLError` (`.unknown`), with your error as its underlying error. Alamofire gives it to your app inside `AFError.requestAdaptationFailed(error:)`, or `AFError.sessionTaskFailed(error:)` for a redirect. The standard decisions still throw `ApproovError`.
 * A required body digest that cannot be generated, or an unsupported signature algorithm, now fails the request with a `URLError` instead of `ApproovError.permanentError`.
+* A connection that Approov pinning refuses still fails with `AFError.serverTrustEvaluationFailed`, but the error inside is now a `URLError` with code `.serverCertificateUntrusted`, not `ApproovError.pinningError`.
