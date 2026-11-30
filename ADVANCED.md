@@ -134,34 +134,6 @@ The package sends a request that is not https as your app wrote it, with no toke
 
 Message signing fails open, with two exceptions. A required body digest that cannot be generated, and an unsupported algorithm from a custom configuration, fail the request with a `URLError`. Any other signature that cannot be produced is left out, and the request goes ahead.
 
-To sign under decisions that `combined(decisions:)` does not offer, combine them with the signer in a mutator of your own. Your mutator makes its decisions and calls the signer from its `handleInterceptorProcessedRequest`. This mutator makes the `ALWAYS_PROCEED` token decisions and signs:
-
-```swift
-import Approov
-import ApproovAFSession
-
-final class ProceedAndSign: ApproovServiceMutator {
-    private let signer = ApproovDefaultMessageSigning().setDefaultFactory(
-        ApproovDefaultMessageSigning.generateDefaultSignatureParametersFactory())
-
-    func handleInterceptorFetchTokenResult(_ approovResults: ApproovTokenFetchResult, url: String) throws -> Bool {
-        return try ApproovAlwaysProceedMutator.ALWAYS_PROCEED.handleInterceptorFetchTokenResult(approovResults, url: url)
-    }
-
-    func handleInterceptorProcessedRequest(_ request: URLRequest, changes: ApproovRequestMutations) throws -> URLRequest {
-        return try signer.handleInterceptorProcessedRequest(request, changes: changes)
-    }
-}
-
-ApproovService.setServiceMutator(ProceedAndSign())
-```
-
-When you write such a mutator:
-
-* Keep your `handleInterceptorProcessedRequest` safe to repeat. The package calls it again for each retry and each redirect, so each attempt is signed again. There is no hook to turn this on or off.
-* To change the request before it is signed, make your change first and then call the signer.
-* Let an error from the signer propagate unchanged. A required body digest that cannot be generated then fails the request, as it does when the signer is installed on its own.
-
 Your backend receives `Signature` and `Signature-Input` headers whose members include `install`, `account` or both. When a signature cannot be produced, the request goes ahead with the other signature or unsigned. The package logs a missing install or account signature as a warning once per process, such as `ApproovService: install message signature unavailable, signed without it`. It logs a request sent unsigned as an error once per process, such as `ApproovService: no message signature could be produced, proceeding unsigned: ...`. It logs later occurrences at `.debug`.
 
 Your backend verifies the signatures as [Installation Message Signing](https://docs.approov.io/operations/message-signing/installation/) and [Account Message Signing](https://docs.approov.io/operations/message-signing/account/) describe.
@@ -175,6 +147,31 @@ ApproovService.setServiceMutator(ApproovDefaultMessageSigning.combined(decisions
 
 ApproovService.setServiceMutator(ApproovDefaultMessageSigning.combined(decisions: .ALWAYS_PROCEED))
 ```
+
+To sign under decisions of your own, write a mutator that makes them and pass it to `combined(decisions:)`. The signer asks your mutator for every decision. It calls your `handleInterceptorProcessedRequest` first and signs the request it returns, so a change you make there is covered by the signature. This mutator lets a request go ahead when the device has a network problem, and otherwise makes the `CLOSE_FAILURE` decisions:
+
+```swift
+import Approov
+import ApproovAFSession
+
+final class ProceedOnNetworkProblem: ApproovServiceMutator {
+    func handleInterceptorFetchTokenResult(_ approovResults: ApproovTokenFetchResult, url: String) throws -> Bool {
+        switch approovResults.status {
+        case .noNetwork, .poorNetwork, .mitmDetected:
+            return true
+        default:
+            return try ApproovCloseFailureMutator.CLOSE_FAILURE.handleInterceptorFetchTokenResult(approovResults, url: url)
+        }
+    }
+}
+
+ApproovService.setServiceMutator(ApproovDefaultMessageSigning.combined(decisions: ProceedOnNetworkProblem()))
+```
+
+When you write such a mutator:
+
+* Do not sign in it. The signer you pass it to does that. A mutator that calls another signer gets every request signed twice. If you pass a signer, only its decisions are used.
+* Keep your `handleInterceptorProcessedRequest` safe to repeat. The package calls it again for each retry and each redirect, so each attempt is signed again. There is no hook to turn this on or off.
 
 ### What the default signature covers
 
