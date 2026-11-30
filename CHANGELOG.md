@@ -47,7 +47,7 @@ Entries marked **Breaking** need a source change. See [upgrading from 3.5.x](REA
 - **Breaking:** `prefetch()`. Remove the call.
 
 ### Fixed
-- Message signing signs the target URI without a fragment and without an explicit default port (`:443` for `https`, `:80` for `http`), so `https://api.example.com:443/v1` and `https://api.example.com/v1` give the same signature.
+- Message signing signs the target URI as it is sent, without a fragment. An explicit default port (`:443`, `:80`) is sent and signed, so do not write one. See [message signing](ADVANCED.md#message-signing).
 - `getLastARC()` makes no token fetch of its own.
 - Requests in flight at once with different binding header values each receive a token bound to their own value. The package matches the binding header name without regard to case.
 - A body redirected with 307 or 308 keeps its `Content-Digest`.
