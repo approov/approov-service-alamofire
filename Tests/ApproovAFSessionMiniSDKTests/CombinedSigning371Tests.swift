@@ -254,6 +254,55 @@ final class CombinedSigning371Tests: XCTestCase {
         XCTAssertEqual(memberNames(response.request), ["install"])
     }
 
+    // MARK: a signer, or a mutator that calls this signer, as the decisions
+
+    func testASignerAsTheDecisionsGivesOnlyItsDecisions() throws {
+        let marking = Marking()
+        var innerSignatures = 0
+        let inner = signer(marking).setInstallMessageSignatureProviderForTesting { message in
+            innerSignatures += 1
+            return ApproovService.getInstallMessageSignature(message: message)
+        }
+        let outer = signer(inner)
+        XCTAssertEqual(String(describing: outer), String(describing: inner))
+        ApproovService.setServiceMutator(outer)
+        let response = try update(base + "/a")
+        XCTAssertEqual(response.decision, .ShouldProceed, String(describing: response.error))
+        XCTAssertEqual(marking.calls, 1)
+        XCTAssertEqual(innerSignatures, 0, "the signer passed as the decisions signed the request")
+        XCTAssertEqual(response.request.value(forHTTPHeaderField: "X-Mutator"), "marked")
+        XCTAssertEqual(memberNames(response.request), ["install"])
+    }
+
+    // a mutator that marks its request and has it signed by a signer making this mutator's decisions
+    private final class SelfSigning: ApproovServiceMutator {
+        private(set) var calls = 0
+        lazy var signer = ApproovDefaultMessageSigning(decisions: self).setDefaultFactory(
+            ApproovDefaultMessageSigning.generateDefaultSignatureParametersFactory().addOptionalHeaders(["X-Mutator"]))
+
+        func handleInterceptorProcessedRequest(_ request: URLRequest, changes: ApproovRequestMutations) throws -> URLRequest {
+            calls += 1
+            var marked = request
+            marked.setValue("marked", forHTTPHeaderField: "X-Mutator")
+            return try signer.handleInterceptorProcessedRequest(marked, changes: changes)
+        }
+    }
+
+    func testADecisionsMutatorThatCallsTheSignerDoesNotLoop() throws {
+        for installSigner in [false, true] {
+            let selfSigning = SelfSigning()
+            ApproovService.setServiceMutator(installSigner ? selfSigning.signer : selfSigning)
+            let response = try update(base + "/a")
+            let label = installSigner ? "signer installed" : "mutator installed"
+            XCTAssertEqual(response.decision, .ShouldProceed, "\(label): \(String(describing: response.error))")
+            XCTAssertEqual(selfSigning.calls, installSigner ? 1 : 2, label)
+            XCTAssertEqual(response.request.value(forHTTPHeaderField: "X-Mutator"), "marked", label)
+            XCTAssertEqual(memberNames(response.request), ["install"], label)
+            let input = try XCTUnwrap(response.request.value(forHTTPHeaderField: "Signature-Input"), label)
+            XCTAssertTrue(input.contains("\"x-mutator\""), "\(label): the mutator's header is not covered: \(input)")
+        }
+    }
+
     // MARK: CLOSE_FAILURE and init()
 
     func testInitStillMakesTheCloseFailureDecisions() throws {

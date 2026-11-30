@@ -82,7 +82,13 @@ public class ApproovDefaultMessageSigning: ApproovServiceMutator, CustomStringCo
      */
     internal init(decisions: ApproovServiceMutator) {
         hostFactories = [:]
-        self.decisions = decisions
+        if let signer = decisions as? ApproovDefaultMessageSigning {
+            // a signer as the decisions would sign every request twice, so only its decisions are kept
+            ApproovService.log(.warning, "ApproovService: combined(decisions:) was given a signer, so only its decisions are used")
+            self.decisions = signer.decisions
+        } else {
+            self.decisions = decisions
+        }
     }
 
     /**
@@ -90,6 +96,8 @@ public class ApproovDefaultMessageSigning: ApproovServiceMutator, CustomStringCo
      * every request carrying the Approov token header, and makes the decisions of the given mutator, such as
      * .CLOSE_FAILURE, .ALWAYS_PROCEED or your own. A signature that cannot be produced is left out and the
      * request goes ahead with the other one, or unsigned. Install it with ApproovService.setServiceMutator.
+     * Pass a mutator that does not sign: if decisions is itself an ApproovDefaultMessageSigning, only its
+     * decisions are used, and a mutator of your own that calls another signer gets the request signed twice.
      *
      * @param decisions is the mutator whose decisions are to be made
      * @return a new signer with the default factory set to sign with both signatures
@@ -245,6 +253,17 @@ public class ApproovDefaultMessageSigning: ApproovServiceMutator, CustomStringCo
      */
     public func handleInterceptorProcessedRequest(_ request: URLRequest,
                                                   changes: ApproovRequestMutations) throws -> URLRequest {
+        // A decisions mutator that calls this signer from its own handleInterceptorProcessedRequest would
+        // call back into it without end. That inner call returns the request unchanged, so the loop stops
+        // and the request is signed once, by the outer call. A hook is called synchronously, so the call in
+        // progress is kept per thread.
+        let threadDictionary = Thread.current.threadDictionary
+        let inProgressKey = "io.approov.service.alamofire.ApproovDefaultMessageSigning.\(ObjectIdentifier(self).hashValue)"
+        if threadDictionary[inProgressKey] != nil {
+            return request
+        }
+        threadDictionary[inProgressKey] = true
+        defer { threadDictionary.removeObject(forKey: inProgressKey) }
         return try processedRequest(decider.handleInterceptorProcessedRequest(request, changes: changes), changes: changes)
     }
 
