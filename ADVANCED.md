@@ -86,7 +86,7 @@ With `ApproovService.setUseApproovStatusIfNoToken(shouldUse: true)`, a request t
 
 ### Errors your app can see
 
-Alamofire gives an error from the package's adapter to your response handler as `AFError.requestAdaptationFailed(error:)`. Inside it:
+Alamofire gives an error from the package's adapter to your response handler as `AFError.requestAdaptationFailed(error:)`. A redirect that the package refuses fails the task instead, so Alamofire gives that error as `AFError.sessionTaskFailed(error:)`. Inside either:
 
 * A `CLOSE_FAILURE` decision is an `ApproovError`, as in 3.5.x. Its message names the status and the URL without user info, query or fragment, for example `Approov token fetch for https://api.example.com/v1/items: NO_NETWORK`.
 * A `URLError` that your own mutator throws is passed on unchanged.
@@ -99,10 +99,13 @@ To read the error inside the `AFError`:
 
 ```swift
 session.request("https://api.example.com/v1/items").response { response in
-    if case .requestAdaptationFailed(let error)? = response.error {
+    switch response.error {
+    case .requestAdaptationFailed(let error)?, .sessionTaskFailed(let error)?:
         if let approovError = error as? ApproovError {
             // a standard decision, such as ApproovError.networkingError
         }
+    default:
+        break
     }
 }
 ```
@@ -391,7 +394,7 @@ The hooks:
 | `handlePinningShouldProcessRequest` | whether Approov connection checks (Managed Trust Roots or configured public keys) apply to a request |
 | `handlePrecheckResult`, `handleFetchTokenResult`, `handleFetchSecureStringResult`, `handleFetchCustomJWTResult` | how the direct methods turn a result into an error |
 
-To fail a request on your own terms, throw a `URLError` from a hook. Your app's error handling then sees an ordinary network failure inside `AFError.requestAdaptationFailed(error:)` (see [Errors your app can see](#errors-your-app-can-see)).
+To fail a request on your own terms, throw a `URLError` from a hook. Your app's error handling then sees an ordinary network failure inside `AFError.requestAdaptationFailed(error:)`, or `AFError.sessionTaskFailed(error:)` for a redirect (see [Errors your app can see](#errors-your-app-can-see)).
 
 This mutator fails a request to your API domains when the app cannot reach the Approov service. It does not send the request with an empty token header. For all other statuses it makes the `CLOSE_FAILURE` decisions:
 

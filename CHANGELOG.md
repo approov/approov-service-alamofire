@@ -11,7 +11,7 @@ Entries marked **Breaking** need a source change. See [upgrading from 3.5.x](REA
 
 ### Changed
 - Uses Approov iOS SDK 3.7.0, which requires iOS 12.0 or later. The minimum iOS version is now 12.0.
-- **Breaking:** A mutator hook that throws anything other than a `URLError` fails the request with a `URLError` (`.unknown`) naming the hook, with your error as its underlying error. Alamofire gives it to your app inside `AFError.requestAdaptationFailed(error:)`. A `URLError` you throw reaches your app unchanged. The standard decisions still throw `ApproovError`.
+- **Breaking:** A mutator hook that throws anything other than a `URLError` fails the request with a `URLError` (`.unknown`) naming the hook, with your error as its underlying error. Alamofire gives it to your app inside `AFError.requestAdaptationFailed(error:)`, or `AFError.sessionTaskFailed(error:)` for a redirect. A `URLError` you throw reaches your app unchanged. The standard decisions still throw `ApproovError`.
 - **Breaking:** A required body digest that cannot be generated, or an unsupported signature algorithm, fails the request with a `URLError` instead of `ApproovError.permanentError`.
 - A failed secure string fetch no longer fails the request. The status name replaces the placeholder, such as `Api-Key: REJECTED`, so a backend that checks the value must expect it. A value that is not a secure string key (`UNKNOWN_KEY`) is left as your app wrote it, as in 3.5.x. See [secure strings](ADVANCED.md#secure-strings).
 - APIs added with `approov api -add <domain> -noApproovToken` receive their secure strings.
@@ -22,7 +22,7 @@ Entries marked **Breaking** need a source change. See [upgrading from 3.5.x](REA
 - Pins are matched to a host regardless of case. A domain with no pins and no Managed Trust Roots connects on OS trust with a warning. Pins that cannot be read refuse the connection.
 - Every log line follows `setLoggingLevel`, and the loggable token is logged at `.debug` only.
 - A missing install or account signature is logged as a warning once per process, and a request sent unsigned as an error once per process. Later occurrences are logged at debug level.
-- Each redirect is protected afresh for its target: the package removes what it added and fetches a token for the target URL. This includes a redirect handler set on a request with `redirect(using:)`. A redirect that your mutator refuses fails the request with your error. See [redirects](ADVANCED.md#redirects).
+- Each redirect is protected afresh for its target: the package removes what it added and fetches a token for the target URL. This includes a redirect handler set on a request with `redirect(using:)`. A redirect that your mutator refuses fails the request with your error, inside `AFError.sessionTaskFailed(error:)`. See [redirects](ADVANCED.md#redirects).
 - On a redirect, the package substitutes query parameters only if the follow-up URL is the URL of your app's request. The package sends other follow-up URLs as the server wrote them. Header substitution does not change.
 - The `httpAdditionalHeaders` of the session's configuration are read for token binding and secure string substitution.
 - Your mutator's `handlePinningShouldProcessRequest` is called for each new connection, with a request that holds only the scheme and host. See [connection validation](ADVANCED.md#connection-validation).

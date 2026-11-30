@@ -12,7 +12,7 @@ The direct methods throw an `ApproovError` on failure:
 - `rejectionError`: attestation was rejected. It carries the ARC and rejection reasons when enabled.
 - `permanentError`, `configurationError`, `initializationError`, `pinningError`: not retryable in normal flows.
 
-What a request fails with is in [errors your app can see](ADVANCED.md#errors-your-app-can-see). Alamofire gives it to your app inside `AFError.requestAdaptationFailed(error:)`.
+What a request fails with is in [errors your app can see](ADVANCED.md#errors-your-app-can-see). Alamofire gives it to your app inside `AFError.requestAdaptationFailed(error:)`, or `AFError.sessionTaskFailed(error:)` for a redirect the package refuses.
 
 ## initialize
 
