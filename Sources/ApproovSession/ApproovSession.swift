@@ -34,12 +34,18 @@ private class ApproovInterceptor: RequestInterceptor {
     public func adapt(_ urlRequest: URLRequest, for session: Session, completion: @escaping (Result<URLRequest, Error>) -> Void) {
         // the mutator that protects the request also protects its redirects
         let mutator = ApproovService.getServiceMutator()
-        let approovUpdateResponse = ApproovService.updateRequestWithApproov(request: urlRequest,
-            sessionConfig: session.sessionConfiguration, mutator: mutator)
-        if (approovUpdateResponse.decision == .ShouldProceed) || (approovUpdateResponse.decision == .ShouldIgnore) {
-            completion(.success(ApproovSessionDelegate.recordingMutator(mutator, on: approovUpdateResponse.request)))
-        } else {
-            completion(.failure(approovUpdateResponse.error ?? URLError(.unknown)))
+        let sessionConfig = session.sessionConfiguration
+        // the token fetch can take some time, so it is not done here: Alamofire calls the adapter on a queue
+        // that targets the session's root queue, which also delivers every response and redirect of the
+        // session. Alamofire accepts the completion from any queue.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let approovUpdateResponse = ApproovService.updateRequestWithApproov(request: urlRequest,
+                sessionConfig: sessionConfig, mutator: mutator)
+            if (approovUpdateResponse.decision == .ShouldProceed) || (approovUpdateResponse.decision == .ShouldIgnore) {
+                completion(.success(ApproovSessionDelegate.recordingMutator(mutator, on: approovUpdateResponse.request)))
+            } else {
+                completion(.failure(approovUpdateResponse.error ?? URLError(.unknown)))
+            }
         }
     }
 }
