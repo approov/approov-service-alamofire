@@ -32,11 +32,20 @@ private class ApproovInterceptor: RequestInterceptor {
      * https://github.com/Alamofire/Alamofire/blob/master/Documentation/AdvancedUsage.md#adapting-and-retrying-requests-with-requestinterceptor
      */
     public func adapt(_ urlRequest: URLRequest, for session: Session, completion: @escaping (Result<URLRequest, Error>) -> Void) {
-        let approovUpdateResponse = ApproovService.updateRequestWithApproov(urlRequest)
-        if (approovUpdateResponse.decision == .ShouldProceed) || (approovUpdateResponse.decision == .ShouldIgnore) {
-            completion(.success(approovUpdateResponse.request))
-        } else {
-            completion(.failure(approovUpdateResponse.error!))
+        // the mutator that protects the request also protects its redirects
+        let mutator = ApproovService.getServiceMutator()
+        let sessionConfig = session.sessionConfiguration
+        // the token fetch can take some time, so it is not done here: Alamofire calls the adapter on a queue
+        // that targets the session's root queue, which also delivers every response and redirect of the
+        // session. Alamofire accepts the completion from any queue.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let approovUpdateResponse = ApproovService.updateRequestWithApproov(request: urlRequest,
+                sessionConfig: sessionConfig, mutator: mutator)
+            if (approovUpdateResponse.decision == .ShouldProceed) || (approovUpdateResponse.decision == .ShouldIgnore) {
+                completion(.success(ApproovSessionDelegate.recordingMutator(mutator, on: approovUpdateResponse.request)))
+            } else {
+                completion(.failure(approovUpdateResponse.error ?? URLError(.unknown)))
+            }
         }
     }
 }
@@ -60,15 +69,13 @@ public class ApproovSession: Session {
                 cachedResponseHandler: CachedResponseHandler? = nil,
                 eventMonitors: [EventMonitor] = []) {
         
-        var localInterceptor: RequestInterceptor?
-        // Create approov interceptor
+        // the interceptor of the app adapts and retries each request first, as it is, and the Approov
+        // interceptor adapts it last
         let approovInterceptor = ApproovInterceptor()
-        if let interceptorWrapper = interceptor {
-            // Append the Approov interceptor to the list of adaptors
-            let interceptors : [RequestInterceptor] = [approovInterceptor]
-            localInterceptor = Interceptor(adapters: interceptorWrapper.adapters, retriers: interceptorWrapper.retriers, interceptors: interceptors)
+        let localInterceptor: RequestInterceptor
+        if let appInterceptor = interceptor {
+            localInterceptor = Interceptor(interceptors: [appInterceptor, approovInterceptor])
         } else {
-            // If no interceptor is provided, create a new one with the Approov interceptor
             localInterceptor = approovInterceptor
         }
         
@@ -81,12 +88,11 @@ public class ApproovSession: Session {
             trustManager = serverTrustManager
         }
         
-        // use any user supplied delegate
-        var sessionDelegate = delegate
-        if (sessionDelegate == nil) {
-            sessionDelegate = SessionDelegate()
-        }
-        
+        // use any user supplied delegate, which gets every callback through a delegate that protects
+        // each redirect afresh for its target
+        let sessionDelegate = delegate ?? SessionDelegate()
+        let approovDelegate = ApproovSessionDelegate(forwardingTo: sessionDelegate)
+
         // we always provide a delegate queue
         let delegateQueue = OperationQueue()
         delegateQueue.underlyingQueue = rootQueue
@@ -94,9 +100,9 @@ public class ApproovSession: Session {
         delegateQueue.maxConcurrentOperationCount = 1
                     
         // construct the Approov specialized session
-        let session = URLSession(configuration: configuration, delegate: sessionDelegate, delegateQueue: delegateQueue)
+        let session = URLSession(configuration: configuration, delegate: approovDelegate, delegateQueue: delegateQueue)
         super.init(session: session,
-                   delegate: sessionDelegate!,
+                   delegate: sessionDelegate,
                    rootQueue: rootQueue,
                    startRequestsImmediately: startRequestsImmediately,
                    requestQueue: requestQueue,
@@ -105,6 +111,6 @@ public class ApproovSession: Session {
                    serverTrustManager: trustManager,
                    redirectHandler: redirectHandler,
                    cachedResponseHandler: cachedResponseHandler,
-                   eventMonitors: eventMonitors)
+                   eventMonitors: eventMonitors + [ApproovMutatorCleanup()])
     }
 }
