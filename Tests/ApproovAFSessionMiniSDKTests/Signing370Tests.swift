@@ -146,11 +146,19 @@ final class Signing370Tests: XCTestCase {
             ("https://api.example.com:8443/v1", "https://api.example.com:8443/v1"),
             ("http://api.example.com:443/v1", "http://api.example.com:443/v1"),
             ("https://api.example.com/v1%2Fx?q=a%20b#frag", "https://api.example.com/v1%2Fx?q=a%20b"),
+            // an empty path is sent as "/"
+            ("https://api.example.com", "https://api.example.com/"),
+            ("https://api.example.com?a=1#frag", "https://api.example.com/?a=1"),
+            ("https://api.example.com:443?a=1", "https://api.example.com:443/?a=1"),
         ]
         for (sent, signed) in targetUris {
             let sentProvider = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: sent))))
             XCTAssertEqual(sentProvider.getTargetUri(), signed, sent)
         }
+        let emptyPath = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: "https://api.example.com?a=1"))))
+        XCTAssertEqual(emptyPath.getPath(), "/")
+        XCTAssertEqual(emptyPath.getRequestTarget(), "/?a=1")
+        XCTAssertEqual(emptyPath.getQuery(), "?a=1")
     }
 
     // URLSession never sends the userinfo, so @target-uri does not carry it. An "@" in the path or query stays.
@@ -161,6 +169,10 @@ final class Signing370Tests: XCTestCase {
             ("https://u:p@api.example.com:443/v1", "https://api.example.com:443/v1"),
             ("https://u@api.example.com/a@b?e=x@y", "https://api.example.com/a@b?e=x@y"),
             ("https://api.example.com/a@b?e=x@y#f@g", "https://api.example.com/a@b?e=x@y"),
+            // an empty path is sent as "/"
+            ("https://u:p@api.example.com", "https://api.example.com/"),
+            ("https://u:p@api.example.com?a=1", "https://api.example.com/?a=1"),
+            ("https://u:p@api.example.com?e=x@y", "https://api.example.com/?e=x@y"),
         ]
         for (sent, signed) in targetUris {
             let provider = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: sent))))
