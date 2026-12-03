@@ -134,7 +134,7 @@ final class Signing370Tests: XCTestCase {
         XCTAssertEqual(provider.getTargetUri(), "https://API.Example.com:8443/p%20a?q=%25x%7Cy")
         XCTAssertEqual(provider.getAuthority(), "api.example.com:8443")
         XCTAssertEqual(provider.getPath(), "/p%20a")
-        XCTAssertEqual(provider.getQuery(), "q=%25x%7Cy")
+        XCTAssertEqual(provider.getQuery(), "?q=%25x%7Cy")
         XCTAssertEqual(provider.getRequestTarget(), "/p%20a?q=%25x%7Cy")
         let defaultPort = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: "https://api.example.com:443/"))))
         XCTAssertEqual(defaultPort.getAuthority(), "api.example.com")
@@ -151,6 +151,67 @@ final class Signing370Tests: XCTestCase {
             let sentProvider = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: sent))))
             XCTAssertEqual(sentProvider.getTargetUri(), signed, sent)
         }
+    }
+
+    func testQueryKeepsItsLeadingQuestionMark() throws {
+        // RFC 9421 section 2.2.7: "?" then the query as sent, or "?" alone when the request has no query
+        let queries = [
+            ("https://api.example.com/p?q=%25x%7Cy", "?q=%25x%7Cy"),
+            ("https://api.example.com/p?a=1&b=a%20b#frag", "?a=1&b=a%20b"),
+            ("https://api.example.com/p", "?"),
+            ("https://api.example.com/p?", "?"),
+            ("https://api.example.com", "?"),
+        ]
+        for (sent, signed) in queries {
+            let provider = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: sent))))
+            XCTAssertEqual(provider.getQuery(), signed, sent)
+        }
+    }
+
+    func testRequestTargetHasOneQuestionMarkOnlyWithAQuery() throws {
+        let targets = [
+            ("https://api.example.com/path?q=%25x%7Cy", "/path?q=%25x%7Cy"),
+            ("https://api.example.com/path", "/path"),
+            ("https://api.example.com/path?", "/path"),
+        ]
+        for (sent, signed) in targets {
+            let provider = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: sent))))
+            XCTAssertEqual(provider.getRequestTarget(), signed, sent)
+        }
+    }
+
+    func testSignatureBaseCoversTheQueryWithItsQuestionMark() throws {
+        let parameters = SignatureParameters()
+            .addComponentIdentifier(ApproovURLSessionComponentProvider.DC_QUERY)
+        let provider = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: "https://api.example.com/p?q=%25x%7Cy"))))
+        let lines = try SignatureBaseBuilder(sigParams: parameters, ctx: provider).createSignatureBase().components(separatedBy: "\n")
+        XCTAssertEqual(lines.first, "\"@query\": ?q=%25x%7Cy")
+        let noQuery = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: "https://api.example.com/p"))))
+        let noQueryLines = try SignatureBaseBuilder(sigParams: parameters, ctx: noQuery).createSignatureBase().components(separatedBy: "\n")
+        XCTAssertEqual(noQueryLines.first, "\"@query\": ?")
+    }
+
+    func testTheInstallSignatureVerifiesOverTheQueryAsSent() throws {
+        let parameters = SignatureParameters()
+            .addComponentIdentifier(ApproovURLSessionComponentProvider.DC_METHOD)
+            .addComponentIdentifier(ApproovURLSessionComponentProvider.DC_QUERY)
+        let request = try sign(base + "/p?q=%25x%7Cy", factory: ApproovDefaultMessageSigning.generateDefaultSignatureParametersFactory(
+            baseParametersOverride: parameters))
+        let input = try XCTUnwrap(members(request.value(forHTTPHeaderField: "Signature-Input")).first).1
+        let token = try XCTUnwrap(request.value(forHTTPHeaderField: "Approov-Token"))
+        let trace = try XCTUnwrap(request.value(forHTTPHeaderField: "Approov-TraceID"))
+        let signatureBase = """
+            "@method": GET
+            "@query": ?q=%25x%7Cy
+            "approov-token": \(token)
+            "approov-traceid": \(trace)
+            "@signature-params": \(input)
+            """
+        let signatureValue = try XCTUnwrap(members(request.value(forHTTPHeaderField: "Signature")).first).1
+        let raw = try XCTUnwrap(Data(base64Encoded: String(signatureValue.dropFirst().dropLast())))
+        let key = try P256.Signing.PublicKey(derRepresentation: try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(Approov.getInstallPublicKey()))))
+        let signature = try P256.Signing.ECDSASignature(rawRepresentation: raw)
+        XCTAssertTrue(key.isValidSignature(signature, for: Data(signatureBase.utf8)), "the signature does not cover:\n\(signatureBase)")
     }
 
     func testSignatureTimesFollowTheApproovServersClock() throws {
