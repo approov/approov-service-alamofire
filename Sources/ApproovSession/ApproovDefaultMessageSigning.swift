@@ -898,7 +898,7 @@ class ApproovURLSessionComponentProvider: ComponentProvider {
     }
 
     public func getRequestTarget() -> String {
-        let query = getQuery()
+        let query = getPercentEncodedQuery()
         return query.isEmpty ? getPath() : "\(getPath())?\(query)"
     }
 
@@ -907,7 +907,12 @@ class ApproovURLSessionComponentProvider: ComponentProvider {
         return request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedPath } ?? ""
     }
 
+    // RFC 9421 section 2.2.7: "?" followed by the query, or "?" alone if the request has no query
     public func getQuery() -> String {
+        return "?" + getPercentEncodedQuery()
+    }
+
+    private func getPercentEncodedQuery() -> String {
         return request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedQuery } ?? ""
     }
 
