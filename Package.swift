@@ -5,7 +5,7 @@ import PackageDescription
 // Release tag -- must match the top CHANGELOG entry, the podspec s.version and
 // the runtime user-property string. Bump all three in a PR; release.yml then tags
 // main at this version.
-let releaseTAG = "3.7.0"
+let releaseTAG = "3.7.1"
 // SDK package version (used for both iOS and watchOS)
 let sdkVersion: Version = "3.7.0"
 let useMiniSDK = ProcessInfo.processInfo.environment["APPROOV_USE_MINI_SDK"] == "1"
