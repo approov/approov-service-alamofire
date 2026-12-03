@@ -890,11 +890,24 @@ class ApproovURLSessionComponentProvider: ComponentProvider {
         return request.url?.scheme ?? "http"
     }
 
-    // @target-uri: the URL exactly as it is sent, which never carries the fragment. An explicit default
-    // port stays, because URLSession sends it in the Host header and the backend rebuilds the value from that.
+    // @target-uri: the URL exactly as it is sent, which never carries the fragment or the userinfo. An explicit
+    // default port stays, because URLSession sends it in the Host header and the backend rebuilds the value from that.
     public func getTargetUri() -> String {
         let url = request.url?.absoluteString ?? ""
-        return url.firstIndex(of: "#").map { String(url[..<$0]) } ?? url
+        return Self.removeUserinfo(url.firstIndex(of: "#").map { String(url[..<$0]) } ?? url)
+    }
+
+    // removes the userinfo, which is everything up to and including the last "@" in the authority. An "@" in
+    // the path or query stays. The URL must have no fragment.
+    private static func removeUserinfo(_ url: String) -> String {
+        guard let separator = url.range(of: "://") else {
+            return url
+        }
+        let authorityEnd = url[separator.upperBound...].firstIndex(where: { $0 == "/" || $0 == "?" }) ?? url.endIndex
+        guard let at = url[separator.upperBound..<authorityEnd].lastIndex(of: "@") else {
+            return url
+        }
+        return String(url[..<separator.upperBound]) + String(url[url.index(after: at)...])
     }
 
     public func getRequestTarget() -> String {

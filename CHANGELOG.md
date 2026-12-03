@@ -9,6 +9,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 
 ### Fixed
 - The `@query` component now includes its leading `?`, as RFC 9421 requires.
+- The `@target-uri` component no longer includes the user name and password of a URL such as `https://user:password@api.example.com`. URLSession does not send them, so a backend could not verify the signature.
 
 ## [3.7.0] - 2026-12-01
 

@@ -153,6 +153,21 @@ final class Signing370Tests: XCTestCase {
         }
     }
 
+    // URLSession never sends the userinfo, so @target-uri does not carry it. An "@" in the path or query stays.
+    func testTheTargetUriDropsTheUserinfo() throws {
+        let targetUris = [
+            ("https://u:p%40x@api.example.com:8443/v1?a=1#f", "https://api.example.com:8443/v1?a=1"),
+            ("https://user@api.example.com/v1", "https://api.example.com/v1"),
+            ("https://u:p@api.example.com:443/v1", "https://api.example.com:443/v1"),
+            ("https://u@api.example.com/a@b?e=x@y", "https://api.example.com/a@b?e=x@y"),
+            ("https://api.example.com/a@b?e=x@y#f@g", "https://api.example.com/a@b?e=x@y"),
+        ]
+        for (sent, signed) in targetUris {
+            let provider = ApproovURLSessionComponentProvider(request: URLRequest(url: try XCTUnwrap(URL(string: sent))))
+            XCTAssertEqual(provider.getTargetUri(), signed, sent)
+        }
+    }
+
     func testQueryKeepsItsLeadingQuestionMark() throws {
         // RFC 9421 section 2.2.7: "?" then the query as sent, or "?" alone when the request has no query
         let queries = [
