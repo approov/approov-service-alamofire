@@ -5,6 +5,12 @@ All notable changes to this package will be documented in this file.
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
 
+## [3.7.1] - 2026-12-09
+
+### Fixed
+- The `URLSession` delegate of an `ApproovSession` answers `isKind(of:)` for the class of its `SessionDelegate`, as the `SessionDelegate` did in 3.5.x. A tool that finds the delegate of a session by its class, such as network instrumentation, finds it again. In 3.7.0 such a tool did not find it.
+
+
 ## [3.7.0] - 2026-12-01
 
 Entries marked **Breaking** need a source change. See [upgrading from 3.5.x](README.md#upgrading-from-35x).
