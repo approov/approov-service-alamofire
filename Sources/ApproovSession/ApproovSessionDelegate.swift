@@ -58,6 +58,12 @@ final class ApproovSessionDelegate: NSObject, URLSessionTaskDelegate, URLSession
         return super.conforms(to: aProtocol) || target.conforms(to: aProtocol)
     }
 
+    // a tool that finds the delegate of a session by its class, such as network instrumentation, finds
+    // the SessionDelegate through this delegate as it does without Approov
+    override func isKind(of aClass: AnyClass) -> Bool {
+        return super.isKind(of: aClass) || target.isKind(of: aClass)
+    }
+
     override func forwardingTarget(for aSelector: Selector!) -> Any? {
         return target
     }
