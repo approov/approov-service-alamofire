@@ -32,13 +32,13 @@ The [Approov documentation for this package](https://docs.approov.io/app-integra
 
 ### Swift Package Manager
 
-In Xcode, choose `File > Add Package Dependencies...`, enter `https://github.com/approov/approov-service-alamofire.git`, choose the dependency rule `Up to Next Major Version` from `3.7.0`, and add the `ApproovAFSession` product to your app target.
+In Xcode, choose `File > Add Package Dependencies...`, enter `https://github.com/approov/approov-service-alamofire.git`, choose the dependency rule `Up to Next Major Version` from `3.7.1`, and add the `ApproovAFSession` product to your app target.
 
 In a `Package.swift`, add the package and the product:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/approov/approov-service-alamofire.git", from: "3.7.0")
+    .package(url: "https://github.com/approov/approov-service-alamofire.git", from: "3.7.1")
 ],
 targets: [
     .target(
@@ -55,7 +55,7 @@ targets: [
 The pods come from GitHub. Add both to your `Podfile` and run `pod install`:
 
 ```ruby
-pod 'ApproovSession', :git => 'https://github.com/approov/approov-service-alamofire.git', :tag => '3.7.0'
+pod 'ApproovSession', :git => 'https://github.com/approov/approov-service-alamofire.git', :tag => '3.7.1'
 pod 'approov-ios-sdk', :git => 'https://github.com/approov/approov-ios-sdk.git', :tag => '3.7.0'
 ```
 
