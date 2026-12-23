@@ -5,10 +5,13 @@ All notable changes to this package will be documented in this file.
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
 
-## [3.7.1] - 2026-12-09
+## [3.7.1] - 2026-12-23
 
 ### Fixed
 - The `URLSession` delegate of an `ApproovSession` answers `isKind(of:)` for the class of its `SessionDelegate`, as the `SessionDelegate` did in 3.5.x. A tool that finds the delegate of a session by its class, such as network instrumentation, finds it again. In 3.7.0 such a tool did not find it.
+- The `@query` component now includes its leading `?`, as RFC 9421 requires.
+- The package signs a URL with a host and no path, such as `https://api.example.com?a=1`, with the path `/`, which is how URLSession sends it. Before, a backend that rebuilds `@path`, `@request-target` or `@target-uri` from the request it received could not verify the signature.
+- The `@target-uri` component no longer includes the user name and password of a URL such as `https://user:password@api.example.com`. URLSession does not send them, so a backend could not verify the signature.
 
 
 ## [3.7.0] - 2026-12-01
